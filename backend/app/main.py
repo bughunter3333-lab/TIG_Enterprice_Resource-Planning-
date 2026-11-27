@@ -50,6 +50,7 @@ from app.routers import (
     status_times,
     production_board,
     remittances,
+    xero,
 )
 from app.routers.admin_settings import router as admin_settings_router
 
@@ -233,6 +234,7 @@ app.include_router(saved_lists.router)
 app.include_router(dispatch_sessions.router)
 app.include_router(rack_sections.router)
 app.include_router(accounting.router)
+app.include_router(xero.router)
 app.include_router(logos.router)
 app.include_router(remittances.router)
 app.include_router(production_board.router)

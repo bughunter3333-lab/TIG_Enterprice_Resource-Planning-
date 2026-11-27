@@ -72,5 +72,12 @@ export function basQuarter(key = todayKey()) {
   };
 }
 
+/** The calendar month before the one containing the day `key`, as day keys. */
+export function lastMonth(key = todayKey()) {
+  const firstOfThis = `${key.slice(0, 7)}-01`;
+  const to = addDays(firstOfThis, -1);
+  return { from: `${to.slice(0, 7)}-01`, to };
+}
+
 export const CAN_READ_LEDGER = ['admin', 'manager'];
 export const CAN_WRITE_LEDGER = ['admin'];

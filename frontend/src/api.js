@@ -63,6 +63,8 @@ async function request(path, options = {}) {
     }
     throw error;
   }
+  // `raw`: the response itself, for a body that is not JSON (a CSV file).
+  if (options.raw) return res;
   return res.status === 204 ? null : res.json();
 }
 
@@ -1436,6 +1438,16 @@ export const accounting = {
   setLockDate: (value) =>
     request('/accounting/lock-date', { method: 'PUT', body: { lock_date: value || null } }),
   backfill: () => request('/accounting/backfill', { method: 'POST' }),
+
+  // A period's invoices and credit notes as Xero's import CSV: the file's text
+  // and how many rows it has (0 when nothing is dated in the range).
+  xeroSales: async ({ from, to, accountCode }) => {
+    const res = await request(
+      `/accounting/xero/sales.csv${ledgerQuery({ date_from: from, date_to: to, account_code: accountCode })}`,
+      { raw: true },
+    );
+    return { csv: await res.text(), rows: Number(res.headers.get('X-Row-Count') ?? 0) };
+  },
 };
 
 export const supplierBills = {

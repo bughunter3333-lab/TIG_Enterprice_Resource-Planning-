@@ -7,6 +7,7 @@ import JournalsTab from './JournalsTab';
 import ChartTab from './ChartTab';
 import ReportsTab from './ReportsTab';
 import SetupTab from './SetupTab';
+import XeroTab from './XeroTab';
 import { CAN_READ_LEDGER } from './accountingFormat';
 
 /**
@@ -17,7 +18,8 @@ import { CAN_READ_LEDGER } from './accountingFormat';
  * loss with wages in it is not for every account. The server enforces that;
  * the tabs follow it so nobody is shown a screen that will only refuse them.
  * Bills are money, so Payables shows only to a role that may read them
- * (overseas staff may not).
+ * (overseas staff may not), and so does Export to Xero, the month's sales as
+ * the file Xero imports.
  *
  * `initialTab` opens it on a tab, and `initialReport` ({ report, from, to })
  * the Reports tab on one report and range — where a Home tile links to.
@@ -32,9 +34,17 @@ const LEDGER_TABS = [
 
 export default function AccountingModule({ suppliers = [], currentUser, initialTab, initialReport }) {
   const canRead = CAN_READ_LEDGER.includes(currentUser?.role);
-  const canPay = useOffer()('GET', '/ap/bills');
-  const tabs = [...(canPay ? [{ id: 'payables', label: 'Payables' }] : []), ...(canRead ? LEDGER_TABS : [])];
-  const opens = (id) => id === 'payables' || (canRead && LEDGER_TABS.some((t) => t.id === id));
+  const offer = useOffer();
+  const canPay = offer('GET', '/ap/bills');
+  const canExport = offer('GET', '/accounting/xero/sales.csv');
+  const tabs = [
+    ...(canPay ? [{ id: 'payables', label: 'Payables' }] : []),
+    ...(canRead ? LEDGER_TABS : []),
+    ...(canExport ? [{ id: 'xero', label: 'Export to Xero' }] : []),
+  ];
+  // Payables and the export are offered once access has loaded, so either may
+  // be asked for before it has.
+  const opens = (id) => id === 'payables' || id === 'xero' || (canRead && LEDGER_TABS.some((t) => t.id === id));
   const [tab, setTab] = useState(opens(initialTab) ? initialTab : (canRead ? 'reports' : 'payables'));
 
   return (
@@ -48,6 +58,7 @@ export default function AccountingModule({ suppliers = [], currentUser, initialT
         {tab === 'journals' && canRead && <JournalsTab currentUser={currentUser} />}
         {tab === 'chart' && canRead && <ChartTab currentUser={currentUser} />}
         {tab === 'setup' && canRead && <SetupTab currentUser={currentUser} />}
+        {tab === 'xero' && canExport && <XeroTab />}
       </div>
     </div>
   );

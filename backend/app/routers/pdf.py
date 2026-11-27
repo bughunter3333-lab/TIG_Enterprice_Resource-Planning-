@@ -32,6 +32,7 @@ from app.core.dependencies import require_any, require_staff
 from app.core.job_weight import order_weight, unweighed_lines
 from app.core.ledger_postings import INVOICED_STATUSES
 from app.core.pdf_text import para
+from app.core.printed_lines import described, printable_lines
 from app.models.dispatch_session import DispatchSessionLine
 from app.models.job import Job
 from app.routers.jobs import _despatch_address
@@ -48,20 +49,6 @@ ACCENT = colors.HexColor("#2563eb")
 LIGHT_BG = colors.HexColor("#f8fafc")
 BORDER = colors.HexColor("#e2e8f0")
 WHITE = colors.white
-
-
-def printable_lines(job: Job) -> list:
-    """The lines a customer's priced document shows.
-
-    Not hidden lines — 'Hide' is how a line is kept off what the customer sees
-    — and not section or note markers. The invoice printed hidden lines (F34);
-    their amounts are still in the totals, as they always were.
-    """
-    return [
-        it
-        for it in (job.items or [])
-        if it.display_type not in ("section", "note") and not it.hide
-    ]
 
 
 def _invoice_terms(
@@ -266,9 +253,7 @@ def _build_pdf(
         discount = float(it.discount or 0)
         total = float(it.total or 0)
         total_inc = round(total * 1.1, 2)
-        desc = it.description or it.stock_code or ""
-        if it.stock_code and it.description:
-            desc = f"{it.stock_code} — {it.description}"
+        desc = described(it)
         rows.append(
             [
                 Paragraph(para(desc), td),

@@ -42,6 +42,15 @@ def line_total(item) -> Decimal:
     return money(Decimal(int(item.order_qty or 0)) * money(item.price_ex))
 
 
+def line_gst(item) -> Decimal:
+    """The GST in a line before the job rounds its GST once for the invoice:
+    a tenth of a line priced ex GST, unrounded; one eleventh of a line priced
+    inc GST, to the cent, as `from_lines` adds it."""
+    if getattr(item, "priced_inc", False):
+        return _inc_gst(item)
+    return line_total(item) * GST_RATE
+
+
 def from_lines(items: Iterable) -> Totals:
     items = list(items)
     by_inc = [item for item in items if getattr(item, "priced_inc", False)]

@@ -1,4 +1,4 @@
-import { basQuarter, financialYear } from '../accountingFormat';
+import { basQuarter, financialYear, lastMonth } from '../accountingFormat';
 import { todayKey } from '../../../lib/dates';
 
 describe('the BAS quarter', () => {
@@ -25,5 +25,21 @@ describe('the BAS quarter', () => {
 
   test('today is the viewer’s own day', () => {
     expect(basQuarter()).toEqual(basQuarter(todayKey()));
+  });
+});
+
+describe('last month', () => {
+  test.each([
+    ['2026-11-28', '2026-10-01', '2026-10-31'],
+    ['2026-11-01', '2026-10-01', '2026-10-31'],
+    ['2027-01-15', '2026-12-01', '2026-12-31'],
+    ['2028-03-31', '2028-02-01', '2028-02-29'],
+    ['2026-07-01', '2026-06-01', '2026-06-30'],
+  ])('from %s is %s to %s', (day, from, to) => {
+    expect(lastMonth(day)).toEqual({ from, to });
+  });
+
+  test('is counted from the viewer’s own day', () => {
+    expect(lastMonth()).toEqual(lastMonth(todayKey()));
   });
 });
