@@ -2807,8 +2807,8 @@ def update_status(
     )
     db.add(comment)
     db.commit()
-    db.refresh(job)
-    return job
+    # Whole: the screen puts it in place of the job it has open.
+    return _job_with_relations(db, job.id)
 
 
 @router.post("/{job_id}/duplicate")
@@ -3059,8 +3059,8 @@ def toggle_lock(
     )
     db.add(comment)
     db.commit()
-    db.refresh(job)
-    return job
+    # Whole: the screen puts it in place of the job it has open.
+    return _job_with_relations(db, job.id)
 
 
 @router.post("/{job_id}/payment")
@@ -3092,8 +3092,8 @@ def record_payment(
     _recalculate_customer_balance(job.customer_id, db)
 
     db.commit()
-    db.refresh(job)
-    return job
+    # Whole: the screen puts it in place of the job it has open.
+    return _job_with_relations(db, job.id)
 
 
 def _take_payment(
@@ -3388,8 +3388,9 @@ def dispatch_job(
         savepoint.rollback()
         raise
     db.commit()
-    db.refresh(job)
-    return {**jsonable_encoder(job), "despatched": _despatched(line)}
+    # Whole: the screen puts it in place of the job it has open.
+    whole = _job_with_relations(db, job.id)
+    return {**jsonable_encoder(whole), "despatched": _despatched(line)}
 
 
 def _pick(job: "Job", picks: dict) -> tuple[int, bool]:
@@ -3504,5 +3505,5 @@ def unprint_job(
     )
     db.add(comment)
     db.commit()
-    db.refresh(job)
-    return job
+    # Whole: the screen puts it in place of the job it has open.
+    return _job_with_relations(db, job.id)
