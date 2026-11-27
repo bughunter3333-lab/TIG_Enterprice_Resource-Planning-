@@ -341,6 +341,13 @@ export const auth = {
   confirm2fa: (code) =>
     request('/auth/confirm-2fa', { method: 'POST', body: { code } }),
 
+  // An admin with no second factor, between the password and going in: the
+  // setup cookie from login (or change of password) opens only these two.
+  setup2faAtSignIn: () => request('/auth/setup-2fa-at-sign-in', { method: 'POST' }),
+
+  confirm2faAtSignIn: (code) =>
+    request('/auth/confirm-2fa-at-sign-in', { method: 'POST', body: { code } }),
+
   logout: () => request('/auth/logout', { method: 'POST' }),
 
   me: () => request('/users/me'),
@@ -1563,6 +1570,8 @@ export const users = {
   // factor as a side effect, so recovering a lost authenticator has to say so.
   resetPassword: (id, newPassword, clear2fa = false) =>
     request(`/users/${id}/reset-password`, { method: 'POST', body: { new_password: newPassword, clear_2fa: clear2fa } }),
+  // A lost phone: the second factor alone, never one's own. Answers the account.
+  resetTwoFactor: (id) => request(`/users/${id}/reset-2fa`, { method: 'POST' }),
 };
 
 // ── Data Import ───────────────────────────────────────────────────────────────

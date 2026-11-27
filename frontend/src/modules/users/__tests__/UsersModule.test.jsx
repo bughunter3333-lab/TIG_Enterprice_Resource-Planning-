@@ -11,7 +11,7 @@ import { subscribe } from '../../../lib/notify';
 import UsersModule from '../UsersModule';
 
 vi.mock('../../../api', () => ({
-  users: { list: vi.fn(), access: vi.fn(), create: vi.fn(), update: vi.fn(), delete: vi.fn(), resetPassword: vi.fn() },
+  users: { list: vi.fn(), access: vi.fn(), create: vi.fn(), update: vi.fn(), delete: vi.fn(), resetPassword: vi.fn(), resetTwoFactor: vi.fn() },
 }));
 
 const ME = { id: 1, username: 'Emon117', full_name: 'Emon Miah', email: 'emon@tig.com.au', role: 'admin', is_active: true, totp_enabled: true, last_login: '2026-10-12T01:30:00+00:00' };
@@ -276,6 +276,42 @@ describe('resetting a password', () => {
     fireEvent.click(dialog().getByRole('button', { name: 'Reset password' }));
     await waitFor(() => expect(users.resetPassword).toHaveBeenCalledWith(3, 'Another1Pass', true));
     await waitFor(() => expect(toasts.at(-1)).toMatchObject({ message: 'Password reset for old_hand, and two-factor sign-in removed' }));
+  });
+});
+
+describe('resetting someone’s two-factor sign-in', () => {
+  test('is offered for another account that has it, and never for your own', async () => {
+    await open();
+    expect(row('Old Hand').getByRole('button', { name: 'Reset two-factor for old_hand' })).toBeInTheDocument();
+    // Nothing to reset on an account without one.
+    expect(row('Jo Smith').queryByRole('button', { name: /Reset two-factor/ })).not.toBeInTheDocument();
+    expect(row('Emon Miah').queryByRole('button', { name: /Reset two-factor/ })).not.toBeInTheDocument();
+  });
+
+  test('asks first, says what happens next, and resets it', async () => {
+    const BOSS = { ...ME, id: 5, username: 'second.admin', full_name: 'Second Admin', email: 's@tig.com.au' };
+    users.list.mockResolvedValue([ME, JO, OLD, BOSS]);
+    users.resetTwoFactor.mockResolvedValue({ ...BOSS, totp_enabled: false });
+    await open();
+    fireEvent.click(row('Second Admin').getByRole('button', { name: 'Reset two-factor for second.admin' }));
+    expect(dialog().getByText(/Second Admin is signed out everywhere/)).toBeInTheDocument();
+    expect(dialog().getByText(/sets it up again at their next sign-in/)).toBeInTheDocument();
+    expect(users.resetTwoFactor).not.toHaveBeenCalled();
+    fireEvent.click(dialog().getByRole('button', { name: 'Reset two-factor' }));
+    await waitFor(() => expect(users.resetTwoFactor).toHaveBeenCalledWith(5));
+    await waitFor(() => expect(toasts.at(-1)).toMatchObject({ message: 'Two-factor sign-in reset for second.admin' }));
+  });
+
+  test('anyone but an admin is told they sign in on a password until they turn it on again', async () => {
+    await open();
+    fireEvent.click(row('Old Hand').getByRole('button', { name: 'Reset two-factor for old_hand' }));
+    expect(dialog().getByText(/signs in with a password alone until they turn it on again/)).toBeInTheDocument();
+  });
+
+  test('your own password reset does not offer to remove yours', async () => {
+    await open();
+    fireEvent.click(row('Emon Miah').getByRole('button', { name: 'Reset password for Emon117' }));
+    expect(dialog().queryByLabelText(/remove two-factor/)).not.toBeInTheDocument();
   });
 });
 

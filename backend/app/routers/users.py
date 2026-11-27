@@ -296,6 +296,9 @@ def update_user(
     return user
 
 
+_NOT_YOUR_OWN_2FA = "You cannot reset your own two-factor. Another admin has to."
+
+
 class PasswordReset(BaseModel):
     new_password: str = Field(max_length=MAX_PASSWORD_CHARS)
     # Off by default: resetting a password should not remove a working second
@@ -315,6 +318,9 @@ def reset_user_password(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin),
 ):
+    # Not one's own second factor, as at /reset-2fa: this would be the way round.
+    if body.clear_2fa and user_id == current_user.id:
+        raise HTTPException(status_code=400, detail=_NOT_YOUR_OWN_2FA)
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
@@ -351,6 +357,43 @@ def reset_user_password(
         current_user.username,
     )
     return {"ok": True}
+
+
+@router.post("/{user_id}/reset-2fa", response_model=UserOut)
+def reset_user_two_factor(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """For a lost or replaced phone: the account's second factor is removed and
+    its sessions end. An admin so reset sets one up again at their next sign-in
+    (app.core.two_factor); anyone else signs in on a password until they turn it
+    on again. The password is left alone — a lost phone is not a lost password.
+
+    Never an admin's own: whoever signs in with the second factor cannot also be
+    the one who takes it off, so a stolen session cannot strip it. A sole admin
+    without their phone is recovered as the spec says
+    (docs/superpowers/specs/2026-11-27-admin-two-factor.md).
+    """
+    if user_id == current_user.id:
+        raise HTTPException(status_code=400, detail=_NOT_YOUR_OWN_2FA)
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    if not user.totp_enabled:
+        raise HTTPException(
+            status_code=400, detail=f"{user.username} has no two-factor set up."
+        )
+    user.totp_enabled = False
+    user.totp_secret = None
+    # Whoever holds the phone may hold a session too, and a sign-in half done.
+    user.token_version = (user.token_version or 0) + 1
+    db.commit()
+    db.refresh(user)
+    logger.info(
+        "user %s: second factor reset, by %s", user.username, current_user.username
+    )
+    return user
 
 
 @router.delete("/{user_id}")

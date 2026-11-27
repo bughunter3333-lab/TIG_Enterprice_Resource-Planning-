@@ -8,7 +8,7 @@ import { auth } from '../../../api';
 import ChoosePasswordScreen from '../ChoosePasswordScreen';
 
 vi.mock('../../../api', () => ({
-  auth: { changePassword: vi.fn(), me: vi.fn() },
+  auth: { changePassword: vi.fn(), me: vi.fn(), setup2faAtSignIn: vi.fn(), confirm2faAtSignIn: vi.fn() },
 }));
 
 const JO = { id: 2, username: 'j.smith', full_name: 'Jo Smith', role: 'staff', must_change_password: true };
@@ -97,4 +97,39 @@ test('the server refusing is shown, and they can try again', async () => {
 test('they can sign out instead', () => {
   fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
   expect(onLogout).toHaveBeenCalled();
+});
+
+describe('an admin with no second factor yet', () => {
+  // The server gives them no session on the new password alone: it takes them
+  // as far as setting up the second factor (backend app/core/two_factor.py).
+  const BOSS = { ...JO, role: 'admin', must_change_password: false, totp_enabled: true };
+  const enter = (code) => fireEvent.change(screen.getByLabelText('Six digit authentication code'), { target: { value: code } });
+
+  beforeEach(() => {
+    auth.changePassword.mockResolvedValue({ message: 'Password updated', requires_2fa_setup: true });
+    auth.setup2faAtSignIn.mockResolvedValue({ qr_code: 'iVBORw0KGgo=', secret: 'JBSWY3DPEHPK3PXP' });
+  });
+
+  test('sets it up next, and goes in once its first code is right', async () => {
+    auth.confirm2faAtSignIn.mockResolvedValue({ user: BOSS });
+    fill('Given2them', 'MyOwn2pass');
+    submit();
+    expect(await screen.findByRole('heading', { name: 'Set up two-factor sign-in' })).toBeInTheDocument();
+    expect(await screen.findByText('JBSW Y3DP EHPK 3PXP')).toBeInTheDocument();
+    expect(onDone).not.toHaveBeenCalled();
+    expect(auth.me).not.toHaveBeenCalled();
+    enter('123456');
+    fireEvent.click(screen.getByRole('button', { name: 'Activate' }));
+    await waitFor(() => expect(onDone).toHaveBeenCalledWith(BOSS));
+    expect(auth.confirm2faAtSignIn).toHaveBeenCalledWith('123456');
+  });
+
+  test('going back from there signs out', async () => {
+    fill('Given2them', 'MyOwn2pass');
+    submit();
+    await screen.findByText('JBSW Y3DP EHPK 3PXP');
+    fireEvent.click(screen.getByRole('button', { name: 'Back to sign in' }));
+    expect(onLogout).toHaveBeenCalled();
+    expect(onDone).not.toHaveBeenCalled();
+  });
 });

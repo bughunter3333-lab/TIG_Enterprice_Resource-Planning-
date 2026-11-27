@@ -71,13 +71,14 @@ async def test_login_inactive_user(async_client: AsyncClient, test_db_session: S
 
 @pytest.mark.integration
 async def test_password_change_invalidates_old_tokens(
-    async_client: AsyncClient, test_admin_user: User, test_db_session: Session
+    async_client: AsyncClient, test_regular_user: User, test_db_session: Session
 ):
     """Changing the password bumps token_version, invalidating previously-issued JWTs
     while keeping the current session signed in via freshly re-issued tokens."""
-    # Log in (test admin has no 2FA) → sets access_token + refresh_token cookies.
+    # Log in (staff, no 2FA: an admin without one is sent to set it up instead —
+    # test_admin_two_factor.py) → sets access_token + refresh_token cookies.
     r = await async_client.post(
-        "/auth/login", json={"username": "testadmin", "password": "password123"}
+        "/auth/login", json={"username": "teststaff", "password": "password123"}
     )
     assert r.status_code == 200
     old_refresh = async_client.cookies.get("refresh_token")

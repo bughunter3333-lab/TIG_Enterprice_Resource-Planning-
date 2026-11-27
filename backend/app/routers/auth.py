@@ -16,6 +16,8 @@ from app.core.security import (
     create_access_token,
     create_refresh_token,
     create_pre_mfa_token,
+    create_mfa_setup_token,
+    MFA_SETUP_MINUTES,
     decode_token,
     generate_totp_secret,
     verify_totp,
@@ -23,6 +25,7 @@ from app.core.security import (
 )
 from app.core.limiter import limiter
 from app.core.config import settings
+from app.core.two_factor import must_set_up_two_factor
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -113,6 +116,15 @@ def login(
         response.set_cookie("pre_mfa_token", pre_token, max_age=300, **COOKIE_OPTS)
         return {"requires_2fa": True}
 
+    # An admin with no second factor yet is not let in on the password alone:
+    # it takes them as far as setting one up. Unless the password is one an
+    # admin gave them — then they choose their own first (the tokens below
+    # reach nothing else) and the change of it sends them here.
+    if must_set_up_two_factor(user) and not user.must_change_password:
+        db.commit()
+        _start_two_factor_setup(response, user)
+        return {"requires_2fa": False, "requires_2fa_setup": True}
+
     # No 2FA configured — issue full tokens
     _issue_tokens(response, user)
     user.last_login = datetime.now(timezone.utc)
@@ -149,6 +161,57 @@ def verify_2fa(
     if not verify_totp(user.totp_secret, body.code):
         raise HTTPException(status_code=401, detail="Invalid 2FA code")
 
+    response.delete_cookie("pre_mfa_token")
+    _issue_tokens(response, user)
+    user.last_login = datetime.now(timezone.utc)
+    db.commit()
+    return {"user": _user_info(user)}
+
+
+@router.post("/setup-2fa-at-sign-in")
+@limiter.limit("10/minute")
+def setup_2fa_at_sign_in(
+    request: Request,
+    pre_mfa_token: Optional[str] = Cookie(default=None),
+    db: Session = Depends(get_db),
+):
+    """A code to scan, for an admin part-way through signing in who has no
+    second factor yet. The same generator as /setup-2fa; only the setup
+    cookie from /login (or /change-password) lets anyone this far."""
+    user = _setting_up(pre_mfa_token, db)
+    secret = generate_totp_secret()
+    user.totp_secret = secret
+    db.commit()
+    return {
+        "qr_code": totp_qr_base64(secret, user.username),
+        "secret": secret,  # for typing in when the code cannot be scanned
+    }
+
+
+@router.post("/confirm-2fa-at-sign-in")
+@limiter.limit("5/minute")
+def confirm_2fa_at_sign_in(
+    request: Request,
+    body: MFASetupConfirmRequest,
+    response: Response,
+    pre_mfa_token: Optional[str] = Cookie(default=None),
+    db: Session = Depends(get_db),
+):
+    """The first code from the authenticator: turns the second factor on and
+    signs the person in, as a sign-in with a code does."""
+    user = _setting_up(pre_mfa_token, db)
+    # 400, not 401, for a code that is not right: the attempt is still open,
+    # and the website reads a 401 as signed out.
+    if not user.totp_secret:
+        raise HTTPException(
+            status_code=400, detail="Ask for a code to scan first, then enter its code."
+        )
+    if not verify_totp(user.totp_secret, body.code):
+        raise HTTPException(
+            status_code=400,
+            detail="That code is not right. Enter the code the app shows now.",
+        )
+    user.totp_enabled = True
     response.delete_cookie("pre_mfa_token")
     _issue_tokens(response, user)
     user.last_login = datetime.now(timezone.utc)
@@ -245,6 +308,14 @@ def change_password(
     # Invalidate every previously-issued JWT (e.g. on other devices)...
     user.token_version = (user.token_version or 0) + 1
     db.commit()
+    # An admin with no second factor is never given a session: the new
+    # password takes them as far as setting one up, as signing in with it
+    # would. The cookies they had end with the version bump above.
+    if must_set_up_two_factor(user):
+        response.delete_cookie("access_token")
+        response.delete_cookie("refresh_token")
+        _start_two_factor_setup(response, user)
+        return {"message": "Password updated", "requires_2fa_setup": True}
     # ...then re-issue fresh tokens so the current session stays signed in.
     _issue_tokens(response, user)
     return {"message": "Password updated"}
@@ -272,6 +343,49 @@ def _issue_tokens(response: Response, user: User):
         max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400,
         **COOKIE_OPTS,
     )
+
+
+def _start_two_factor_setup(response: Response, user: User):
+    """The cookie between the password and the first code, for an account that
+    must set up a second factor. Same cookie name as the code check's; its
+    token's type says which of the two it is."""
+    token = create_mfa_setup_token(user.id, user.token_version or 0)
+    response.set_cookie(
+        "pre_mfa_token", token, max_age=MFA_SETUP_MINUTES * 60, **COOKIE_OPTS
+    )
+
+
+def _setting_up(token: Optional[str], db: Session) -> User:
+    """The account a setup cookie was issued to, while it still holds."""
+    expired = HTTPException(
+        status_code=401,
+        detail="Signing in took too long. Sign in again to set up two-factor.",
+    )
+    if not token:
+        raise HTTPException(status_code=401, detail="Sign in first.")
+    payload = decode_token(token)
+    if not payload or payload.get("type") != "mfa_setup":
+        raise expired
+    try:
+        user_id = int(payload["sub"])
+    except (ValueError, TypeError):
+        raise expired
+    user = db.query(User).filter(User.id == user_id).first()
+    # A reset or a deactivation part-way through ends the attempt, as it does
+    # every other token.
+    if not user or not user.is_active:
+        raise expired
+    if payload.get("tv", 0) != (user.token_version or 0):
+        raise expired
+    # Until an admin has a second factor the password is all it takes to get
+    # here, so two people may be part-way at once. Whoever finished first holds
+    # the account: the other's cookie must not swap its secret for theirs.
+    if user.totp_enabled:
+        raise HTTPException(
+            status_code=409,
+            detail="Two-factor is already set up on this account. Sign in with its code.",
+        )
+    return user
 
 
 def _require_authenticated(

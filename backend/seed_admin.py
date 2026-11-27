@@ -52,7 +52,10 @@ def main():
     )
     db.add(user)
     db.commit()
-    print(f"Admin user '{username}' created. Set up 2FA on first login via /auth/setup-2fa.")
+    print(
+        f"Admin user '{username}' created. Signing in sets up their two-factor "
+        "sign-in first."
+    )
 
 if __name__ == "__main__":
     main()

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { auth } from '../../api';
 import { passwordProblem } from '../users/userRules';
+import TwoFactorSetup from './TwoFactorSetup';
 import '../../LoginScreen.css';
 
 /**
@@ -18,6 +19,7 @@ export default function ChoosePasswordScreen({ user, onDone, onLogout }) {
   const [tried, setTried] = useState(false);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [settingUp, setSettingUp] = useState(false);
   // The first field to fix after a refused save — a new object each time,
   // so the same field is focused again on a second refusal.
   const [refused, setRefused] = useState(null);
@@ -45,11 +47,18 @@ export default function ChoosePasswordScreen({ user, onDone, onLogout }) {
       return;
     }
     setSaving(true);
+    let res;
     try {
-      await auth.changePassword(given, chosen);
+      res = await auth.changePassword(given, chosen);
     } catch (err) {
       setError(err.message);
       setSaving(false);
+      return;
+    }
+    // An admin with no second factor is given no session on the new password:
+    // they set one up first, and that signs them in.
+    if (res?.requires_2fa_setup) {
+      setSettingUp(true);
       return;
     }
     // The password has changed, and this browser was signed in afresh with it.
@@ -75,6 +84,17 @@ export default function ChoosePasswordScreen({ user, onDone, onLogout }) {
       </div>
     );
   };
+
+  if (settingUp) {
+    return (
+      <div className="signin">
+        <main className="signin-card">
+          <TwoFactorSetup onDone={onDone} onBack={onLogout} />
+        </main>
+        <footer className="signin-foot">Total Image Group · internal system · Sydney</footer>
+      </div>
+    );
+  }
 
   return (
     <div className="signin">

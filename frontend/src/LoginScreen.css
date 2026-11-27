@@ -143,6 +143,15 @@
 .signin-qr { display: flex; justify-content: center; margin-bottom: 16px; }
 .signin-qr img { display: block; padding: 8px; border: 1px solid var(--s-hairline); border-radius: 8px; background: #fff; }
 
+/* The setup key, for typing in when the code cannot be scanned. */
+.signin-key-note { margin: 0 0 6px; text-align: center; }
+.signin-key {
+  display: block; margin-bottom: 16px; padding: 8px; text-align: center;
+  font-family: 'Geist Mono Variable', ui-monospace, monospace; font-size: 14px; letter-spacing: .04em;
+  color: var(--s-text); background: var(--s-ground); border: 1px solid var(--s-hairline); border-radius: 8px;
+  user-select: all; overflow-wrap: anywhere;
+}
+
 .signin-spinner {
   width: 14px; height: 14px; border-radius: 50%;
   border: 2px solid rgba(255, 255, 255, .45); border-top-color: #fff;

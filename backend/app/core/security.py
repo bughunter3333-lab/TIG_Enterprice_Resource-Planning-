@@ -89,6 +89,23 @@ def create_pre_mfa_token(user_id: int, token_version: int = 0) -> str:
     )
 
 
+# Longer than the five minutes for typing a code: setting up can mean
+# installing an authenticator app first.
+MFA_SETUP_MINUTES = 10
+
+
+def create_mfa_setup_token(user_id: int, token_version: int = 0) -> str:
+    """Issued after the password check to an account that must set up a second
+    factor before it is let in (app.core.two_factor). Its own type, so it opens
+    the two setup routes and nothing else — not even the code check, which the
+    pre-MFA token is for. It carries the token version like every other token.
+    """
+    return create_token(
+        {"sub": str(user_id), "type": "mfa_setup", "tv": token_version},
+        timedelta(minutes=MFA_SETUP_MINUTES),
+    )
+
+
 def decode_token(token: str) -> Optional[dict]:
     try:
         return jwt.decode(token, settings.SECRET_KEY, algorithms=["HS256"])

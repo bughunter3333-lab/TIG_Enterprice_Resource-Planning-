@@ -161,6 +161,9 @@ export default function UsersModule({ currentUser, initialFilter }) {
                     <td style={{ ...cell, whiteSpace: 'nowrap', textAlign: 'right' }}>
                       <Button size="sm" variant="ghost" aria-label={`Edit ${u.username}`} onClick={show('edit', u)}>Edit</Button>
                       <Button size="sm" variant="ghost" aria-label={`Reset password for ${u.username}`} onClick={show('reset', u)}>Reset password</Button>
+                      {may.resetTwoFactor && u.totp_enabled && (
+                        <Button size="sm" variant="ghost" aria-label={`Reset two-factor for ${u.username}`} onClick={show('resetTwoFactor', u)}>Reset two-factor</Button>
+                      )}
                       {may.deactivate && (u.is_active
                         ? <Button size="sm" variant="ghost" aria-label={`Deactivate ${u.username}`} onClick={show('deactivate', u)}>Deactivate</Button>
                         : <Button size="sm" variant="ghost" aria-label={`Reactivate ${u.username}`} onClick={show('reactivate', u)}>Reactivate</Button>)}
@@ -183,8 +186,8 @@ export default function UsersModule({ currentUser, initialFilter }) {
 
       {open?.kind === 'add' && <AddUserDialog users={users} onClose={close} />}
       {open?.kind === 'edit' && <EditUserDialog user={open.user} users={users} me={currentUser} onClose={close} />}
-      {open?.kind === 'reset' && <ResetPasswordDialog user={open.user} onClose={close} />}
-      {['deactivate', 'reactivate', 'delete'].includes(open?.kind) && <ConfirmUserDialog kind={open.kind} user={open.user} onClose={close} />}
+      {open?.kind === 'reset' && <ResetPasswordDialog user={open.user} me={currentUser} onClose={close} />}
+      {['deactivate', 'reactivate', 'delete', 'resetTwoFactor'].includes(open?.kind) && <ConfirmUserDialog kind={open.kind} user={open.user} onClose={close} />}
     </div>
   );
 }

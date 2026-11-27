@@ -26,7 +26,8 @@ test.describe('app boot', () => {
 // ── Authenticated core flow ─────────────────────────────────────────────────
 // Runs only against a live deployment with a seeded user. Export:
 //   E2E_BASE_URL, E2E_USERNAME, E2E_PASSWORD
-// (a 2FA-enabled user can't be driven headlessly, so use a non-2FA test user).
+// (a 2FA-enabled user can't be driven headlessly past the code, so use a
+// non-admin test user: an admin without 2FA is sent to set it up instead).
 const FULL = Boolean(
   process.env.E2E_BASE_URL && process.env.E2E_USERNAME && process.env.E2E_PASSWORD,
 );

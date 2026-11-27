@@ -75,9 +75,9 @@ describe('editing an account', () => {
 });
 
 describe('what an admin may do to an account', () => {
-  test('anything to someone else; not their own role, access or account', () => {
-    expect(allowed({ id: 1 }, USERS[1])).toEqual({ changeRole: true, deactivate: true, remove: true, self: false });
-    expect(allowed({ id: 1 }, USERS[0])).toEqual({ changeRole: false, deactivate: false, remove: false, self: true });
+  test('anything to someone else; not their own role, access, account or second factor', () => {
+    expect(allowed({ id: 1 }, USERS[1])).toEqual({ changeRole: true, deactivate: true, remove: true, resetTwoFactor: true, self: false });
+    expect(allowed({ id: 1 }, USERS[0])).toEqual({ changeRole: false, deactivate: false, remove: false, resetTwoFactor: false, self: true });
   });
 });
 

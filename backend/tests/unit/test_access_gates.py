@@ -42,6 +42,12 @@ PUBLIC = {
     ("POST", "/auth/verify-2fa"),
     ("POST", "/auth/refresh"),
     ("POST", "/auth/logout"),
+    # An admin with no second factor yet, between the password and the first
+    # code: the short-lived setup cookie is all they hold, and these two are
+    # the only routes it opens (tests/integration/test_admin_two_factor.py
+    # tries it against every route).
+    ("POST", "/auth/setup-2fa-at-sign-in"),
+    ("POST", "/auth/confirm-2fa-at-sign-in"),
 }
 # Check the sign-in cookie themselves, inside the handler (routers/auth.py,
 # _require_authenticated): the change of password has to answer an account

@@ -1,5 +1,6 @@
 import { useState, useRef } from 'react';
 import { auth } from './api';
+import TwoFactorSetup from './modules/auth/TwoFactorSetup';
 import './LoginScreen.css';
 
 /**
@@ -7,8 +8,9 @@ import './LoginScreen.css';
  * uses: a single card on Horizon's light ground, labelled fields, one
  * emphasized action.
  *
- * All four steps of the auth flow are unchanged — credentials, 2FA verify, 2FA
- * setup, and the errors between them. Only the presentation moved.
+ * The steps: credentials, 2FA verify, 2FA setup, and the errors between them.
+ * An admin with no second factor yet is sent from the password to setting one
+ * up (TwoFactorSetup; backend app/core/two_factor.py) before going in.
  */
 export default function LoginScreen({ onLogin }) {
   const [step, setStep] = useState('credentials');
@@ -27,9 +29,14 @@ export default function LoginScreen({ onLogin }) {
     setLoading(true);
     try {
       const res = await auth.login(username, password);
-      if (res.requires_2fa) { setStep('2fa'); } else { onLogin(res.user); }
+      // An admin with no second factor yet sets one up before going in.
+      if (res.requires_2fa_setup) { setStep('setup-at-sign-in'); }
+      else if (res.requires_2fa) { setStep('2fa'); } else { onLogin(res.user); }
     } catch (err) { setError(err.message); } finally { setLoading(false); }
   };
+
+  // The setup cookie ends with the attempt, so going back is signing in afresh.
+  const backFromSetup = () => { setStep('credentials'); setPassword(''); setError(''); };
 
   const handle2FA = async (e) => {
     e.preventDefault(); setError(''); setLoading(true);
@@ -153,6 +160,8 @@ export default function LoginScreen({ onLogin }) {
             </button>
           </form>
         )}
+
+        {step === 'setup-at-sign-in' && <TwoFactorSetup onDone={onLogin} onBack={backFromSetup} />}
 
         {step === 'setup2fa' && (
           <form onSubmit={handleConfirm2FA}>
