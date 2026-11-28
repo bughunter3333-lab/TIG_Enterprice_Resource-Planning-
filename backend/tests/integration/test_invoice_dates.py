@@ -86,6 +86,9 @@ class TestEveryWayInIsDated:
         assert client.get("/accounting/health").json()["unposted_invoices"] == []
 
     def test_imported_from_jim2_with_day_first_dates(self, client, db):
+        # A job's customer must be in the system (Postgres's foreign key).
+        db.add(Customer(id="IDC3", name="Imported Co", credit_limit=100000.0))
+        db.commit()
         csv = (
             "Job#,Cust#,Customer,Status,Inv#,Inv Date,Total Ex,Tax,Total Inc\n"
             "ID-IMP,IDC3,Imported Co,Invoiced,INV-9,05/06/2026,100,10,110\n"

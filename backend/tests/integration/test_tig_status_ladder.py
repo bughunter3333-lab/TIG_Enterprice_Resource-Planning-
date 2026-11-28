@@ -224,6 +224,9 @@ class TestJim2PriorityIsTheOrderCategory:
     """Jim2's Priority holds Normal/Branch/Employee (JIM7); urgency stays ours."""
 
     def test_an_imported_branch_order_keeps_its_category(self, client, db):
+        # A job's customer must be in the system (Postgres's foreign key).
+        db.add(Customer(id="LAD-IC", name="Import Co", credit_limit=99999.0))
+        db.commit()
         csv = (
             "Job#,Cust#,Customer,Status,Priority,Total Ex,Tax,Total Inc\n"
             "LAD-I1,LAD-IC,Import Co,Booked,Branch,100,10,110\n"

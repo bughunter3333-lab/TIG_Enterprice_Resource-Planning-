@@ -1,9 +1,12 @@
 import { useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { BookOpen, Download, FileSpreadsheet, FileText, Package, RefreshCw, Truck, Users } from 'lucide-react';
+import { BookOpen, Download, FileSearch, FileSpreadsheet, FileText, Package, RefreshCw, Truck, Users } from 'lucide-react';
 import { notify } from '../../lib/notify';
+import { useOffer } from '../../lib/useMyAccess';
+import Button from '../../ui/Button';
 import { T } from '../../ui/tokens';
 import * as api from '../../api';
+import ImportReport from './ImportReport';
 
 /**
  * Data import — the CSV/spreadsheet loader for customers, stock, suppliers and
@@ -19,6 +22,7 @@ import * as api from '../../api';
  */
 export default function ImportModule() {
   const queryClient = useQueryClient();
+  const offer = useOffer();
   const [importFiles, setImportFiles] = useState({});
   const [importResults, setImportResults] = useState({});
   const [importLoading, setImportLoading] = useState({});
@@ -92,19 +96,22 @@ export default function ImportModule() {
     }
   };
 
-  const handleImport = async (key) => {
+  // `check`: the same import, run row by row and saved nowhere — the report
+  // says what it would do (docs/superpowers/specs/2026-11-27-import-check.md).
+  const handleImport = async (key, { check = false } = {}) => {
     const file = importFiles[key];
     if (!file) return;
-    setImportLoading(l => ({ ...l, [key]: true }));
+    setImportLoading(l => ({ ...l, [key]: check ? 'check' : 'import' }));
     setImportResults(r => ({ ...r, [key]: null }));
     try {
       let result;
       if (key === 'card-files') {
-        result = await api.importData.cardFiles(file);
+        result = await api.importData.cardFiles(file, { check });
       } else {
-        result = await api.importData[key](file);
+        result = await api.importData[key](file, { check });
       }
-      setImportResults(r => ({ ...r, [key]: { ...result, ok: true } }));
+      setImportResults(r => ({ ...r, [key]: { ...result, check, ok: true } }));
+      if (check) return; // nothing changed
       // Refresh the affected data via React Query cache invalidation
       if (key === 'customers') queryClient.invalidateQueries({ queryKey: ['customers'] });
       if (key === 'suppliers') queryClient.invalidateQueries({ queryKey: ['suppliers'] });
@@ -112,7 +119,7 @@ export default function ImportModule() {
       if (key === 'jobs') queryClient.invalidateQueries({ queryKey: ['jobs'] });
       if (key === 'card-files') queryClient.invalidateQueries({ queryKey: ['cardFiles'] });
     } catch (e) {
-      setImportResults(r => ({ ...r, [key]: { ok: false, error: e.message } }));
+      setImportResults(r => ({ ...r, [key]: { ok: false, check, error: e.message } }));
     } finally {
       setImportLoading(l => ({ ...l, [key]: false }));
     }
@@ -136,7 +143,8 @@ export default function ImportModule() {
         <ol className="list-decimal list-inside space-y-1 text-accent-strong">
           <li>Download the CSV template for the data type you want to import.</li>
           <li>Fill it in with your existing data (or export from your old ERP and use the flexible column matching — most common column names are recognised automatically).</li>
-          <li>Upload the file below and click <strong>Import</strong>.</li>
+          <li>Upload the file below and click <strong>Check file</strong> first: it runs the import row by row and saves nothing, then lists every problem by row and every column it does not read.</li>
+          <li>When the check is clean, click <strong>Import</strong>.</li>
           <li>Existing records with the same ID will be <strong>updated</strong>. New records will be <strong>inserted</strong>.</li>
         </ol>
       </div>
@@ -149,10 +157,12 @@ export default function ImportModule() {
           const result = importResults[entity.key];
           const isLoading = importLoading[entity.key];
           const file = importFiles[entity.key];
+          // The check is the import's own route, so the same gate offers both.
+          const mayImport = offer('POST', `/import/${entity.key}`);
 
           return (
-            <div key={entity.key} className="rounded-xl overflow-hidden"
-              style={{ background: T.panel, border: `2px solid ${result?.ok ? '#86efac' : T.hairline}` }}>
+            <div key={entity.key} role="region" aria-label={entity.label} className="rounded-xl overflow-hidden"
+              style={{ background: T.panel, border: `2px solid ${result?.ok && !result.check ? '#86efac' : T.hairline}` }}>
               {/* Card header — specialty colour kept per entity identity */}
               <div className={`px-5 py-4 border-b flex items-center justify-between ${c.card}`}>
                 <div className="flex items-center space-x-3">
@@ -240,55 +250,38 @@ export default function ImportModule() {
                   </div>
                 )}
 
-                {/* Result banner */}
-                {result && result.ok && (
-                  <div className="bg-ok-tint border border-ok rounded-lg p-3 text-sm">
-                    <p className="font-semibold text-ok mb-1">Import complete</p>
-                    <div className="grid grid-cols-3 gap-2 text-center">
-                      <div className="rounded-sm p-2" style={{ background: T.panel }}>
-                        <p className="text-lg font-bold text-ok">{result.inserted}</p>
-                        <p className="text-xs" style={{ color: T.textMuted }}>Inserted</p>
-                      </div>
-                      <div className="rounded-sm p-2" style={{ background: T.panel }}>
-                        <p className="text-lg font-bold" style={{ color: T.accentStrong }}>{result.updated}</p>
-                        <p className="text-xs" style={{ color: T.textMuted }}>Updated</p>
-                      </div>
-                      <div className="rounded-sm p-2" style={{ background: T.panel }}>
-                        <p className="text-lg font-bold" style={{ color: T.textMuted }}>{result.skipped}</p>
-                        <p className="text-xs" style={{ color: T.textMuted }}>Skipped</p>
-                      </div>
-                    </div>
-                    {result.errors && result.errors.length > 0 && (
-                      <div className="mt-2">
-                        <p className="text-xs font-medium text-danger mb-1">{result.errors.length} row(s) had errors:</p>
-                        <div className="max-h-24 overflow-y-auto space-y-0.5">
-                          {result.errors.map((e, i) => (
-                            <p key={i} className="text-xs text-danger">Row {e.row}: {e.error}</p>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
+                {/* The report: an import's, or a check's of what it would do */}
+                {result && result.ok && <ImportReport report={result} />}
                 {result && !result.ok && (
                   <div className="bg-danger-tint border border-danger rounded-lg p-3 text-sm text-danger">
-                    <p className="font-semibold">Import failed</p>
+                    <p className="font-semibold">{result.check ? 'Check failed' : 'Import failed'}</p>
                     <p className="text-xs mt-1">{result.error}</p>
                   </div>
                 )}
 
-                {/* Import button — specialty colour kept per entity identity */}
-                <button
-                  onClick={() => handleImport(entity.key)}
-                  disabled={!file || isLoading}
-                  className={`w-full py-2.5 rounded-lg text-white font-medium text-sm flex items-center justify-center transition-colors ${c.btn} disabled:opacity-40 disabled:cursor-not-allowed`}
-                >
-                  {isLoading ? (
-                    <><RefreshCw className="w-4 h-4 mr-2 animate-spin" />Importing…</>
-                  ) : (
-                    <><FileSpreadsheet className="w-4 h-4 mr-2" />Import {entity.label}</>
-                  )}
-                </button>
+                {mayImport && (
+                  <div className="flex gap-2">
+                    <Button size="lg" onClick={() => handleImport(entity.key, { check: true })} disabled={!file || !!isLoading}>
+                      {isLoading === 'check' ? (
+                        <><RefreshCw size={14} className="animate-spin" aria-hidden />Checking…</>
+                      ) : (
+                        <><FileSearch size={14} aria-hidden />Check file (nothing is saved)</>
+                      )}
+                    </Button>
+                    {/* Import button — specialty colour kept per entity identity */}
+                    <button
+                      onClick={() => handleImport(entity.key)}
+                      disabled={!file || !!isLoading}
+                      className={`flex-1 py-2.5 rounded-lg text-white font-medium text-sm flex items-center justify-center transition-colors ${c.btn} disabled:opacity-40 disabled:cursor-not-allowed`}
+                    >
+                      {isLoading === 'import' ? (
+                        <><RefreshCw className="w-4 h-4 mr-2 animate-spin" />Importing…</>
+                      ) : (
+                        <><FileSpreadsheet className="w-4 h-4 mr-2" />Import {entity.label}</>
+                      )}
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           );

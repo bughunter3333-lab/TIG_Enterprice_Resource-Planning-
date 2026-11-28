@@ -1,8 +1,10 @@
 import csv
 import io
-from fastapi import APIRouter, Depends, UploadFile, File, HTTPException
-from sqlalchemy.orm import Session
-from typing import Any
+from dataclasses import dataclass, field
+from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Query
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session, SessionTransaction
+from typing import Any, Iterator
 
 # Vercel refuses a request body over 4.5 MB with an error page of its own, so
 # the limit sits below it and is said in words.
@@ -577,18 +579,38 @@ CARD_FILE_MAP = {
 # ── CSV parsing helpers ───────────────────────────────────────────────────────
 
 
-def parse_csv(content: bytes) -> list[dict]:
-    """Decode and parse CSV, handling BOM and common encodings."""
+def _decode(content: bytes) -> str:
+    """The file as text, handling BOM and common encodings."""
     for encoding in ("utf-8-sig", "utf-8", "latin-1", "cp1252"):
         try:
-            text = content.decode(encoding)
-            break
+            return content.decode(encoding)
         except UnicodeDecodeError:
             continue
-    else:
-        text = content.decode("utf-8-sig", errors="replace")
-    reader = csv.DictReader(io.StringIO(text))
+    return content.decode("utf-8-sig", errors="replace")
+
+
+def parse_csv(content: bytes) -> list[dict]:
+    """Decode and parse CSV, handling BOM and common encodings."""
+    reader = csv.DictReader(io.StringIO(_decode(content)))
     return [dict(row) for row in reader]
+
+
+def csv_headers(content: bytes) -> list[str]:
+    """The file's column headers as it writes them, rows or no rows."""
+    return list(csv.DictReader(io.StringIO(_decode(content))).fieldnames or [])
+
+
+def _data_rows(rows: list[dict]) -> Iterator[tuple[int, dict]]:
+    """(row number, row) for each row that holds data. Blank rows and the `#`
+    comment rows Jim2 templates carry are passed over and keep their numbers:
+    row 1 is the first row under the headers."""
+    for i, row in enumerate(rows, 1):
+        values = list(row.values())
+        if values and str(values[0]).startswith("#"):
+            continue
+        if not any(v and str(v).strip() for v in values):
+            continue
+        yield i, row
 
 
 def normalise_key(k: str) -> str:
@@ -641,6 +663,203 @@ def safe_int(val, default: int = 0) -> int:
         return int(float(str(val).replace(",", "").strip())) if val else default
     except (ValueError, TypeError):
         return default
+
+
+# ── The report: what an import did, or what a check says it would do ─────────
+# docs/superpowers/specs/2026-11-27-import-check.md
+
+_SKIPPED = "a row without it is skipped"
+
+# The columns each import needs: (the fields any one of which will do, the
+# column as the report names it, what happens to a file without it).
+CUSTOMER_NEEDS = (
+    (
+        ("id",),
+        "Card Code / Cust#",
+        "without it each customer is given a code by its row number "
+        "(CUST-IMP-0001), so importing the file again matches rows, not customers",
+    ),
+    (("name",), "Name", _SKIPPED),
+)
+SUPPLIER_NEEDS = (
+    (
+        ("id",),
+        "Vend# / Supplier Code",
+        "without it each supplier is given a code by its row number "
+        "(SUP-IMP-0001), so importing the file again matches rows, not suppliers",
+    ),
+    (("name",), "Name", _SKIPPED),
+)
+INVENTORY_NEEDS = (
+    (("sku",), "Stock Code", _SKIPPED),
+    (("name",), "ShortDesc / Description", _SKIPPED),
+)
+JOB_NEEDS = (
+    (
+        ("id",),
+        "Job#",
+        "without it each job is given a number by its row number (IMP-000001), "
+        "so importing the file again matches rows, not jobs",
+    ),
+    (
+        ("customer_id",),
+        "Cust#",
+        "without it a job goes on the customer UNKNOWN, and is skipped when "
+        "there is none",
+    ),
+    (("status",), "Status", "without it every job comes in as FINISH"),
+)
+CARD_FILE_NEEDS = ((("ship_code",), "Card Code / Ship#", _SKIPPED),)
+
+
+@dataclass
+class _Tally:
+    """What an import does with its rows, counted as it goes."""
+
+    read: int = 0
+    inserted: int = 0
+    updated: int = 0
+    skipped: int = 0
+    errors: list[dict] = field(default_factory=list)
+
+    def refuse(self, row: int, reason: str) -> None:
+        self.errors.append({"row": row, "error": reason})
+        self.skipped += 1
+
+
+def _column_report(
+    headers: list[str], field_map: dict[str, list[str]], needs: tuple
+) -> dict:
+    """The file's columns against what the import reads, as `map_row` reads.
+
+    Unrecognised: no field has the header among its names, so the import never
+    looks at it. Unread: a field has it, but reads another of its names that
+    the file also has (Jim2's job list has Name and Acc. Mgr; Acc. Mgr is read
+    for the person). Missing: a column the import needs that the file lacks.
+    """
+    # A later column of the same name is the one read, as in `map_row`.
+    position_of = {}
+    for position, header in enumerate(headers):
+        if normalise_key(header or ""):
+            position_of[normalise_key(header)] = position
+    fields_of: dict[str, list[str]] = {}
+    for canonical, aliases in field_map.items():
+        for alias in aliases:
+            fields_of.setdefault(alias, []).append(canonical)
+    read_from = {
+        canonical: key
+        for canonical, aliases in field_map.items()
+        for key in [next((a for a in aliases if a in position_of), None)]
+        if key is not None
+    }
+    read = set(read_from.values())
+
+    unrecognised, unread = [], []
+    for position, header in enumerate(headers):
+        key = normalise_key(header or "")
+        if not key:
+            continue
+        if key not in fields_of:
+            unrecognised.append(header)
+        elif key not in read or position_of[key] != position:
+            name = fields_of[key][0]
+            unread.append(
+                {
+                    "column": header,
+                    "field": name,
+                    "read_instead": headers[position_of[read_from[name]]],
+                }
+            )
+    missing = [
+        {"column": label, "why": why}
+        for fields, label, why in needs
+        if not any(f in read_from for f in fields)
+    ]
+    return {
+        "unrecognised_columns": unrecognised,
+        "unread_columns": unread,
+        "missing_columns": missing,
+    }
+
+
+def _report(
+    tally: _Tally,
+    *,
+    check: bool,
+    save_error: str | None,
+    content: bytes,
+    field_map: dict[str, list[str]],
+    needs: tuple,
+) -> dict:
+    """One report for an import and for its check: the same rows counted the
+    same way, every error by its row, and the file's columns."""
+    return {
+        "check": check,
+        "rows_read": tally.read,
+        "inserted": tally.inserted,
+        "updated": tally.updated,
+        "skipped": tally.skipped,
+        "errors": tally.errors,
+        "save_error": save_error,
+        **_column_report(csv_headers(content), field_map, needs),
+    }
+
+
+def _finish(db: Session, outer: SessionTransaction, *, check: bool) -> str | None:
+    """End an import. The import commits; a check writes what the import would
+    write, so the database refuses what it would refuse, and takes all of it
+    back — rows, numbers, ledger entries, stock. A check never commits."""
+    if not check:
+        outer.commit()
+        db.commit()
+        return None
+    try:
+        db.flush()
+    except SQLAlchemyError as exc:
+        outer.rollback()
+        return (
+            "the database would refuse the file as a whole, so nothing would "
+            f"be saved: {_database_says(exc)}"
+        )
+    outer.rollback()
+    return None
+
+
+def _database_says(exc: SQLAlchemyError) -> str:
+    return str(getattr(exc, "orig", None) or exc).splitlines()[0]
+
+
+def _why_refused(exc: Exception) -> str:
+    """A refused row's reason, as the error that refused it says it."""
+    if isinstance(exc, SQLAlchemyError):
+        return f"the database refused it: {_database_says(exc)}"
+    reason = exc.detail if isinstance(exc, HTTPException) else exc
+    if isinstance(reason, dict):  # a repeat names the job it repeats
+        reason = reason.get("message", reason)
+    return str(reason)
+
+
+def _too_long(model, data: dict) -> str | None:
+    """Each text too long for its column. Postgres refuses one at the commit,
+    and took every other row of the file with it; SQLite stores it, so a check
+    on it would have said nothing."""
+    columns = model.__table__.columns
+    over = [
+        f"{key.replace('_', ' ')} is {len(value)} characters; it holds at most "
+        f"{columns[key].type.length}"
+        for key, value in data.items()
+        if isinstance(value, str)
+        and key in columns
+        and getattr(columns[key].type, "length", None)
+        and len(value) > columns[key].type.length
+    ]
+    return "; ".join(over) or None
+
+
+def _repeated(what: str, code: str, first_row: int) -> str:
+    """A code a file gives twice. The second was added beside the first, and
+    the database refused both at the commit, with every other row."""
+    return f"{what} {code} is on row {first_row} of this file already"
 
 
 # ── Download CSV templates ────────────────────────────────────────────────────
@@ -698,32 +917,36 @@ def download_template(entity: str, _: User = Depends(require_staff)):
 # ── Import endpoints ──────────────────────────────────────────────────────────
 
 
+# Every import takes `?check=true`: the same run, row by row, rolled back at
+# the end instead of committed, answering the same report
+# (docs/superpowers/specs/2026-11-27-import-check.md).
+_CHECK = Query(False, description="Check the file: run the import, save nothing")
+
+
 @router.post("/customers")
 async def import_customers(
     file: UploadFile = File(...),
+    check: bool = _CHECK,
     db: Session = Depends(get_db),
     _: User = Depends(require_staff),
 ):
-    rows = parse_csv(await _read_csv_file(file))
-    inserted = updated = skipped = 0
-    errors: list[dict] = []
+    content = await _read_csv_file(file)
+    tally = _Tally()
+    seen: dict[str, int] = {}
+    outer = db.begin_nested()
 
-    for i, row in enumerate(rows, 1):
-        # Skip comment rows (Jim2 templates include comment lines)
-        if not any(v and str(v).strip() for v in row.values()):
-            continue
-        raw_vals = list(row.values())
-        if raw_vals and str(raw_vals[0]).startswith("#"):
-            continue
-
+    for i, row in _data_rows(parse_csv(content)):
+        tally.read += 1
         try:
             mapped = map_row(row, CUSTOMER_MAP)
             if not mapped.get("name"):
-                errors.append({"row": i, "error": "Missing required field: name"})
-                skipped += 1
+                tally.refuse(i, "Missing required field: name")
                 continue
 
             cust_id = mapped.get("id") or f"CUST-IMP-{i:04d}"
+            if cust_id in seen:
+                tally.refuse(i, _repeated("Customer code", cust_id, seen[cust_id]))
+                continue
             existing = db.query(Customer).filter(Customer.id == cust_id).first()
 
             data: dict[str, Any] = {
@@ -741,53 +964,58 @@ async def import_customers(
                 "account_manager": mapped.get("account_manager"),
                 "status": mapped.get("status") or "Active",
             }
+            too_long = _too_long(Customer, data)
+            if too_long:
+                tally.refuse(i, too_long)
+                continue
 
             if existing:
                 for k, v in data.items():
                     if k != "id" and v is not None:
                         setattr(existing, k, v)
-                updated += 1
+                tally.updated += 1
             else:
                 db.add(Customer(**data))
-                inserted += 1
+                tally.inserted += 1
+            seen[cust_id] = i
         except Exception as e:
-            errors.append({"row": i, "error": str(e)})
-            skipped += 1
+            tally.refuse(i, str(e))
 
-    db.commit()
-    return {
-        "inserted": inserted,
-        "updated": updated,
-        "skipped": skipped,
-        "errors": errors[:20],
-    }
+    save_error = _finish(db, outer, check=check)
+    return _report(
+        tally,
+        check=check,
+        save_error=save_error,
+        content=content,
+        field_map=CUSTOMER_MAP,
+        needs=CUSTOMER_NEEDS,
+    )
 
 
 @router.post("/suppliers")
 async def import_suppliers(
     file: UploadFile = File(...),
+    check: bool = _CHECK,
     db: Session = Depends(get_db),
     _: User = Depends(require_staff),
 ):
-    rows = parse_csv(await _read_csv_file(file))
-    inserted = updated = skipped = 0
-    errors: list[dict] = []
+    content = await _read_csv_file(file)
+    tally = _Tally()
+    seen: dict[str, int] = {}
+    outer = db.begin_nested()
 
-    for i, row in enumerate(rows, 1):
-        raw_vals = list(row.values())
-        if raw_vals and str(raw_vals[0]).startswith("#"):
-            continue
-        if not any(v and str(v).strip() for v in row.values()):
-            continue
-
+    for i, row in _data_rows(parse_csv(content)):
+        tally.read += 1
         try:
             mapped = map_row(row, SUPPLIER_MAP)
             if not mapped.get("name"):
-                errors.append({"row": i, "error": "Missing required field: name"})
-                skipped += 1
+                tally.refuse(i, "Missing required field: name")
                 continue
 
             sup_id = mapped.get("id") or f"SUP-IMP-{i:04d}"
+            if sup_id in seen:
+                tally.refuse(i, _repeated("Supplier code", sup_id, seen[sup_id]))
+                continue
             existing = db.query(Supplier).filter(Supplier.id == sup_id).first()
 
             data: dict[str, Any] = {
@@ -801,52 +1029,57 @@ async def import_suppliers(
                 "currency": mapped.get("currency") or "AUD",
                 "status": mapped.get("status") or "Active",
             }
+            too_long = _too_long(Supplier, data)
+            if too_long:
+                tally.refuse(i, too_long)
+                continue
 
             if existing:
                 for k, v in data.items():
                     if k != "id" and v is not None:
                         setattr(existing, k, v)
-                updated += 1
+                tally.updated += 1
             else:
                 db.add(Supplier(**data))
-                inserted += 1
+                tally.inserted += 1
+            seen[sup_id] = i
         except Exception as e:
-            errors.append({"row": i, "error": str(e)})
-            skipped += 1
+            tally.refuse(i, str(e))
 
-    db.commit()
-    return {
-        "inserted": inserted,
-        "updated": updated,
-        "skipped": skipped,
-        "errors": errors[:20],
-    }
+    save_error = _finish(db, outer, check=check)
+    return _report(
+        tally,
+        check=check,
+        save_error=save_error,
+        content=content,
+        field_map=SUPPLIER_MAP,
+        needs=SUPPLIER_NEEDS,
+    )
 
 
 @router.post("/inventory")
 async def import_inventory(
     file: UploadFile = File(...),
+    check: bool = _CHECK,
     db: Session = Depends(get_db),
     _: User = Depends(require_staff),
 ):
-    rows = parse_csv(await _read_csv_file(file))
-    inserted = updated = skipped = 0
-    errors: list[dict] = []
+    content = await _read_csv_file(file)
+    tally = _Tally()
+    seen: dict[str, int] = {}
+    outer = db.begin_nested()
 
-    for i, row in enumerate(rows, 1):
-        raw_vals = list(row.values())
-        if raw_vals and str(raw_vals[0]).startswith("#"):
-            continue
-        if not any(v and str(v).strip() for v in row.values()):
-            continue
-
+    for i, row in _data_rows(parse_csv(content)):
+        tally.read += 1
         try:
             mapped = map_row(row, INVENTORY_MAP)
             if not mapped.get("sku") or not mapped.get("name"):
-                errors.append(
-                    {"row": i, "error": "Missing required fields: sku or name"}
+                tally.refuse(i, "Missing required fields: sku or name")
+                continue
+            if mapped["sku"] in seen:
+                tally.refuse(
+                    i, _repeated("Stock code", mapped["sku"], seen[mapped["sku"]])
                 )
-                skipped += 1
                 continue
 
             existing = (
@@ -867,26 +1100,32 @@ async def import_inventory(
                 "location": mapped.get("location"),
                 "status": mapped.get("status") or "Active",
             }
+            too_long = _too_long(InventoryItem, data)
+            if too_long:
+                tally.refuse(i, too_long)
+                continue
 
             if existing:
                 for k, v in data.items():
                     if k != "sku" and v is not None:
                         setattr(existing, k, v)
-                updated += 1
+                tally.updated += 1
             else:
                 db.add(InventoryItem(**data))
-                inserted += 1
+                tally.inserted += 1
+            seen[mapped["sku"]] = i
         except Exception as e:
-            errors.append({"row": i, "error": str(e)})
-            skipped += 1
+            tally.refuse(i, str(e))
 
-    db.commit()
-    return {
-        "inserted": inserted,
-        "updated": updated,
-        "skipped": skipped,
-        "errors": errors[:20],
-    }
+    save_error = _finish(db, outer, check=check)
+    return _report(
+        tally,
+        check=check,
+        save_error=save_error,
+        content=content,
+        field_map=INVENTORY_MAP,
+        needs=INVENTORY_NEEDS,
+    )
 
 
 # What an issued invoice says, by the name a refusal gives it. An import does
@@ -1118,33 +1357,42 @@ def _import_job_row(
     _recalculate_customer_balance(job.customer_id, db)
 
 
+def _no_such_customer(db: Session, customer_id: str, given: bool) -> str | None:
+    """A job's customer must be one the system has: Postgres refuses any other
+    at the row's flush (the foreign key), and SQLite stores it."""
+    if db.get(Customer, customer_id) is not None:
+        return None
+    if not given:
+        return "no Cust# on the row, and there is no customer UNKNOWN to put it on"
+    return (
+        f"customer {customer_id} is not in the system: import the customers "
+        "first, or correct the Cust#"
+    )
+
+
 @router.post("/jobs")
 async def import_jobs(
     file: UploadFile = File(...),
+    check: bool = _CHECK,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_staff),
 ):
     from app.core import invoice_numbers
 
-    rows = parse_csv(await _read_csv_file(file))
-    inserted = updated = skipped = 0
-    errors: list[dict] = []
+    content = await _read_csv_file(file)
+    tally = _Tally()
     # The number sequence once, first: rows that invoice take it after their
-    # job otherwise (app/core/row_locks.py). An import is run on its own.
+    # job otherwise (app/core/row_locks.py). An import is run on its own. Taken
+    # before any savepoint, which would let it go on a rollback.
     invoice_numbers._lock_sequence(db)
+    outer = db.begin_nested()
 
-    for i, row in enumerate(rows, 1):
-        raw_vals = list(row.values())
-        if raw_vals and str(raw_vals[0]).startswith("#"):
-            continue
-        if not any(v and str(v).strip() for v in row.values()):
-            continue
-
+    for i, row in _data_rows(parse_csv(content)):
+        tally.read += 1
         try:
             mapped = map_row(row, JOB_MAP)
             if not mapped.get("customer_name") and not mapped.get("customer_id"):
-                errors.append({"row": i, "error": "Missing customer_name or Cust#"})
-                skipped += 1
+                tally.refuse(i, "Missing customer_name or Cust#")
                 continue
 
             job_id = str(mapped.get("id") or f"IMP-{i:06d}")
@@ -1202,62 +1450,67 @@ async def import_jobs(
                 "serial_no": mapped.get("serial_no"),
                 "name_contact": mapped.get("name_contact"),
             }
+            refused = _too_long(Job, data) or _no_such_customer(
+                db, cust_id, given=bool(mapped.get("customer_id"))
+            )
+            if refused:
+                tally.refuse(i, refused)
+                continue
 
             # A savepoint per row, so a row that is refused takes nothing of
             # itself into the commit — and nothing of the rows before it out.
+            # Whatever refuses it: the database refusing a row, left unrolled,
+            # refused every row after it and the commit (a 500), and anything
+            # else left the half-written row in the commit.
             savepoint = db.begin_nested()
             try:
                 _import_job_row(db, data, existing, current_user, paid=paid)
                 savepoint.commit()
-            except (HTTPException, ValueError) as exc:
+            except Exception as exc:
                 savepoint.rollback()
-                reason = exc.detail if isinstance(exc, HTTPException) else str(exc)
-                if isinstance(reason, dict):  # a repeat names the job it repeats
-                    reason = reason.get("message", reason)
-                errors.append({"row": i, "error": str(reason)})
-                skipped += 1
+                tally.refuse(i, _why_refused(exc))
                 continue
             if existing:
-                updated += 1
+                tally.updated += 1
             else:
-                inserted += 1
+                tally.inserted += 1
         except Exception as e:
-            errors.append({"row": i, "error": str(e)})
-            skipped += 1
+            tally.refuse(i, str(e))
 
-    db.commit()
-    return {
-        "inserted": inserted,
-        "updated": updated,
-        "skipped": skipped,
-        "errors": errors[:20],
-    }
+    save_error = _finish(db, outer, check=check)
+    return _report(
+        tally,
+        check=check,
+        save_error=save_error,
+        content=content,
+        field_map=JOB_MAP,
+        needs=JOB_NEEDS,
+    )
 
 
 @router.post("/card-files")
 async def import_card_files(
     file: UploadFile = File(...),
+    check: bool = _CHECK,
     db: Session = Depends(get_db),
     _: User = Depends(require_staff),
 ):
     """Import ship-to addresses (Jim2 CardFile export for delivery cards)."""
-    rows = parse_csv(await _read_csv_file(file))
-    inserted = updated = skipped = 0
-    errors: list[dict] = []
+    content = await _read_csv_file(file)
+    tally = _Tally()
+    seen: dict[str, int] = {}
+    outer = db.begin_nested()
 
-    for i, row in enumerate(rows, 1):
-        raw_vals = list(row.values())
-        if raw_vals and str(raw_vals[0]).startswith("#"):
-            continue
-        if not any(v and str(v).strip() for v in row.values()):
-            continue
-
+    for i, row in _data_rows(parse_csv(content)):
+        tally.read += 1
         try:
             mapped = map_row(row, CARD_FILE_MAP)
             ship_code = mapped.get("ship_code")
             if not ship_code:
-                errors.append({"row": i, "error": "Missing ship_code / Card Code"})
-                skipped += 1
+                tally.refuse(i, "Missing ship_code / Card Code")
+                continue
+            if ship_code in seen:
+                tally.refuse(i, _repeated("Ship code", ship_code, seen[ship_code]))
                 continue
 
             # Derive customer_code from ship_code prefix if not supplied
@@ -1285,26 +1538,32 @@ async def import_card_files(
                 "email": mapped.get("email"),
                 "notes": mapped.get("notes"),
             }
+            too_long = _too_long(CardFile, data)
+            if too_long:
+                tally.refuse(i, too_long)
+                continue
 
             if existing:
                 for k, v in data.items():
                     if k != "ship_code" and v is not None:
                         setattr(existing, k, v)
-                updated += 1
+                tally.updated += 1
             else:
                 db.add(CardFile(**data))
-                inserted += 1
+                tally.inserted += 1
+            seen[ship_code] = i
         except Exception as e:
-            errors.append({"row": i, "error": str(e)})
-            skipped += 1
+            tally.refuse(i, str(e))
 
-    db.commit()
-    return {
-        "inserted": inserted,
-        "updated": updated,
-        "skipped": skipped,
-        "errors": errors[:20],
-    }
+    save_error = _finish(db, outer, check=check)
+    return _report(
+        tally,
+        check=check,
+        save_error=save_error,
+        content=content,
+        field_map=CARD_FILE_MAP,
+        needs=CARD_FILE_NEEDS,
+    )
 
 
 @router.post("/preview")

@@ -1591,13 +1591,17 @@ export const styles = {
   generateSkus: (id) => request(`/styles/${id}/generate-skus`, { method: 'POST' }),
 };
 
+// `{ check: true }` runs the import and saves nothing, answering the same
+// report (docs/superpowers/specs/2026-11-27-import-check.md).
+const importRoute = (route, { check = false } = {}) => `/import/${route}${check ? '?check=true' : ''}`;
+
 export const importData = {
   preview: (file) => uploadCSV('/import/preview', file),
-  customers: (file) => uploadCSV('/import/customers', file),
-  suppliers: (file) => uploadCSV('/import/suppliers', file),
-  inventory: (file) => uploadCSV('/import/inventory', file),
-  jobs: (file) => uploadCSV('/import/jobs', file),
-  cardFiles: (file) => uploadCSV('/import/card-files', file),
+  customers: (file, opts) => uploadCSV(importRoute('customers', opts), file),
+  suppliers: (file, opts) => uploadCSV(importRoute('suppliers', opts), file),
+  inventory: (file, opts) => uploadCSV(importRoute('inventory', opts), file),
+  jobs: (file, opts) => uploadCSV(importRoute('jobs', opts), file),
+  cardFiles: (file, opts) => uploadCSV(importRoute('card-files', opts), file),
   templateUrl: (entity) => `${BASE}/import/template/${entity}`,
 };
 
