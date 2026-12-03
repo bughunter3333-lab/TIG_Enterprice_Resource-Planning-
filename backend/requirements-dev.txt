@@ -16,4 +16,4 @@ mypy==2.4.1
 bandit==1.7.5
 
 # Development
-ipython==8.19.0
+ipython==9.19.1
