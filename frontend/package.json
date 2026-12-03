@@ -47,7 +47,7 @@
     "jsdom": "^30.0.1",
     "lint-staged": "^17.4.1",
     "postcss": "^8.5.33",
-    "prettier": "^3.9.6",
+    "prettier": "^3.10.1",
     "tailwindcss": "^4.3.5",
     "vite": "^8.3.8",
     "vitest": "^4.1.12"
