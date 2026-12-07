@@ -535,3 +535,38 @@ def test_a_check_names_a_value_error_at_the_save(client, db, monkeypatch):
     assert "nothing would be saved" in report["save_error"]
     assert "NUL (0x00)" in report["save_error"]
     assert db.get(Customer, "NU-3") is None
+
+
+# ── The preview: the file's columns are its header line ──────────────────────
+
+
+def _preview(client, text):
+    body = io.BytesIO(text.encode())
+    r = client.post("/import/preview", files={"file": ("f.csv", body, "text/csv")})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_a_preview_whose_first_row_runs_past_the_header(client):
+    """The columns were the first row's keys, and that row's extra cells sit
+    under None: normalise_key(None) answered a 500, which the screen showed as
+    "Could not read" for a file Check then read row by row."""
+    preview = _preview(client, "Card Code,Name\nC-1,Acme,stray\nC-2,Bravo\n")
+    assert preview["columns"] == ["Card Code", "Name"]
+    assert (preview["detected_type"], preview["row_count"]) == ("customers", 2)
+
+
+def test_a_preview_of_a_file_with_only_its_headers(client):
+    preview = _preview(client, "Card Code,Name\n")
+    assert (preview["columns"], preview["detected_type"]) == (
+        ["Card Code", "Name"],
+        "customers",
+    )
+    assert preview["row_count"] == 0
+
+
+def test_a_preview_names_a_header_given_twice_once(client):
+    """As the import reads it: the later column is the one."""
+    preview = _preview(client, "Card Code,Name,Name\nC-1,First,Second\n")
+    assert preview["columns"] == ["Card Code", "Name"]
+    assert preview["preview"][0]["Name"] == "Second"

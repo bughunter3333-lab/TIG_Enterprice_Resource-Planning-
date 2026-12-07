@@ -1637,7 +1637,8 @@ async def import_card_files(
 @router.post("/preview")
 async def preview_csv(file: UploadFile = File(...), _: User = Depends(require_staff)):
     """Return first 10 rows + detected columns + auto-detected entity type."""
-    rows = parse_csv(await _read_csv_file(file))
+    content = await _read_csv_file(file)
+    rows = parse_csv(content)
     # Skip comment/blank rows for preview
     data_rows = [
         r
@@ -1645,7 +1646,8 @@ async def preview_csv(file: UploadFile = File(...), _: User = Depends(require_st
         if any(v and str(v).strip() for v in r.values())
         and not (list(r.values()) and str(list(r.values())[0]).startswith("#"))
     ]
-    columns = list(rows[0].keys()) if rows else []
+    # The header line, not a row's keys: cells past the header sit under None.
+    columns = list(dict.fromkeys(csv_headers(content)))
 
     # Auto-detect entity type from column names
     col_set = {normalise_key(c) for c in columns}
