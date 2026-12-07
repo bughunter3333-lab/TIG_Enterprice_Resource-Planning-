@@ -2,7 +2,7 @@ import KpiTile from '../../ui/KpiTile';
 import { T } from '../../ui/tokens';
 import { reportFigures, reportHeadline } from './importOutcome';
 
-const TONE = { ok: T.ok, danger: T.danger };
+const TONE = { ok: T.ok, warn: T.warn, danger: T.danger };
 
 function Listed({ title, items, render, tone = T.text }) {
   if (!items?.length) return null;

@@ -381,3 +381,157 @@ def test_a_job_value_too_long_for_its_column_is_refused(client, db):
     assert report["skipped"] == 1
     assert "description" in report["errors"][0]["error"]
     assert "200" in report["errors"][0]["error"]
+
+
+# ── Rows keep their numbers; a code already saved may be given again ────────
+
+
+def test_a_row_keeps_its_number_after_an_empty_line(client):
+    """csv's DictReader dropped an empty line, so every row after one was
+    reported a row early. Row 1 is the first line under the headers."""
+    text = "Card Code,Name\nRN-A,Alpha\n\nRN-B,\n"
+    report = _post(client, "customers", text, check=True)
+    assert report["rows_read"] == 2
+    assert [e["row"] for e in report["errors"]] == [3]
+
+
+def test_a_quoted_field_over_two_lines_is_one_row(client):
+    text = 'Card Code,Name,Address\nRN-C,Charlie,"1 Main St\nSydney"\nRN-D,\n'
+    report = _post(client, "customers", text, check=True)
+    assert [e["row"] for e in report["errors"]] == [2]
+
+
+def test_a_file_without_codes_numbers_them_by_that_row(client, db):
+    _post(client, "customers", "Name\nRN Alpha\n\nRN Beta\n", check=False)
+    db.expire_all()
+    assert db.get(Customer, "CUST-IMP-0001").name == "RN Alpha"
+    assert db.get(Customer, "CUST-IMP-0003").name == "RN Beta"
+
+
+_ALREADY_SAVED = [
+    (
+        "customers",
+        lambda: Customer(id="RP-C", name="Old"),
+        "Card Code,Name\nRP-C,First\nRP-C,Last\n",
+        lambda db: db.get(Customer, "RP-C").name,
+    ),
+    (
+        "suppliers",
+        lambda: Supplier(id="RP-S", name="Old"),
+        "Vend#,Name\nRP-S,First\nRP-S,Last\n",
+        lambda db: db.get(Supplier, "RP-S").name,
+    ),
+    (
+        "inventory",
+        lambda: InventoryItem(sku="RP-I", name="Old"),
+        "Stock Code,ShortDesc\nRP-I,First\nRP-I,Last\n",
+        lambda db: db.get(InventoryItem, "RP-I").name,
+    ),
+    (
+        "card-files",
+        lambda: CardFile(ship_code="RP.SYD", customer_code="RP.HO", company_name="Old"),
+        "Card Code,Name\nRP.SYD,First\nRP.SYD,Last\n",
+        lambda db: db.get(CardFile, "RP.SYD").company_name,
+    ),
+]
+
+
+@pytest.mark.parametrize("check", [True, False], ids=["check", "import"])
+@pytest.mark.parametrize(
+    "route,saved,text,name", _ALREADY_SAVED, ids=[r[0] for r in _ALREADY_SAVED]
+)
+def test_a_code_already_saved_given_twice_updates_it_twice(
+    client, db, route, saved, text, name, check
+):
+    """Only a code the file adds twice is refused: two inserts of one key fail
+    the save. One already saved is updated by each row, and the last stands."""
+    db.add(saved())
+    db.commit()
+    report = _post(client, route, text, check=check)
+    assert (report["updated"], report["skipped"], report["errors"]) == (2, 0, [])
+    db.expire_all()
+    assert name(db) == ("Old" if check else "Last")
+
+
+# ── Rows the file has written wrongly, or the database would refuse ─────────
+
+# Each import, given a row with a cell more than the header (an unquoted comma
+# in a name) and a row whose extra cells are empty (trailing commas).
+_EXTRA_CELLS = [
+    ("customers", "Card Code,Name\nXC-1,Alpha, Pty Ltd\nXC-2,Beta,,\n"),
+    ("suppliers", "Vend#,Name\nXS-1,Alpha, Pty Ltd\nXS-2,Beta,,\n"),
+    ("inventory", "Stock Code,ShortDesc\nXI-1,Tee, red\nXI-2,Tee,,\n"),
+    ("card-files", "Card Code,Name\nXF.1,Alpha, Pty Ltd\nXF.2,Beta,,\n"),
+    (
+        "jobs",
+        f"Job#,Cust#,Status\nXJ-1,{CUSTOMER},Order,Rush\nXJ-2,{CUSTOMER},Order,,\n",
+    ),
+]
+
+
+@pytest.mark.parametrize("route,text", _EXTRA_CELLS, ids=[r for r, _ in _EXTRA_CELLS])
+def test_a_row_with_more_cells_than_the_header(client, db, route, text):
+    """The extra cells were read as a column with no name, and the row refused
+    with "'NoneType' object has no attribute 'strip'"."""
+    db.add(Customer(id=CUSTOMER, name="Check Co", credit_limit=99999.0))
+    db.commit()
+    for check in (True, False):
+        report = _post(client, route, text, check=check)
+        assert report["errors"] == [
+            {
+                "row": 1,
+                "error": "row has 1 more cell than the header (an unquoted comma?)",
+            }
+        ]
+        assert (report["inserted"], report["skipped"]) == (1, 1)
+
+
+def test_a_row_of_empty_cells_only_is_blank(client):
+    text = "Card Code,Name\n,,,\nXC-3,Three\n"
+    report = _post(client, "customers", text, check=True)
+    assert (report["rows_read"], report["errors"]) == (1, [])
+
+
+_NUL = [
+    ("customers", "Card Code,Name\nNU-1,Bad\x00Name\nNU-2,Good\n", "name"),
+    ("suppliers", "Vend#,Name\nNU-S1,Bad\x00Name\nNU-S2,Good\n", "name"),
+    ("inventory", "Stock Code,ShortDesc\nNU-I1,Bad\x00Tee\nNU-I2,Tee\n", "name"),
+    ("card-files", "Card Code,Name\nNU.1,Bad\x00Name\nNU.2,Good\n", "company name"),
+    (
+        "jobs",
+        f"Job#,Cust#,Status,Notes\nNU-J1,{CUSTOMER},Order,Bad\x00note\n"
+        f"NU-J2,{CUSTOMER},Order,Good\n",
+        "notes",
+    ),
+]
+
+
+@pytest.mark.parametrize("route,text,field", _NUL, ids=[r for r, _, _ in _NUL])
+def test_a_nul_character_is_refused_by_its_row(client, db, route, text, field):
+    """Postgres refuses a NUL in text at the save with a plain ValueError — a
+    500 for the check and the import alike; SQLite stores it."""
+    db.add(Customer(id=CUSTOMER, name="Check Co", credit_limit=99999.0))
+    db.commit()
+    report = _post(client, route, text, check=True)
+    assert report["errors"] == [
+        {"row": 1, "error": f"{field} holds a NUL (0x00) character"}
+    ]
+    assert report["inserted"] == 1
+
+
+def test_a_check_names_a_value_error_at_the_save(client, db, monkeypatch):
+    """psycopg2 refuses some values with a ValueError, not a database error:
+    the check answered a 500 instead of saying the save would fail."""
+    real_flush = db.flush
+
+    def _refused(*args, **kwargs):
+        if db.new:
+            raise ValueError("A string literal cannot contain NUL (0x00) characters.")
+        return real_flush(*args, **kwargs)
+
+    monkeypatch.setattr(db, "flush", _refused)
+    report = _post(client, "customers", "Card Code,Name\nNU-3,Three\n", check=True)
+    monkeypatch.undo()
+    assert "nothing would be saved" in report["save_error"]
+    assert "NUL (0x00)" in report["save_error"]
+    assert db.get(Customer, "NU-3") is None

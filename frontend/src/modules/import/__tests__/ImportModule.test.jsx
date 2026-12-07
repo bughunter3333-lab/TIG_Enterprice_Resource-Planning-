@@ -16,6 +16,7 @@ import { renderWithQuery } from '../../../test/renderWithQuery';
 import ImportModule from '../ImportModule';
 
 import { importData, users } from '../../../api';
+import { subscribe } from '../../../lib/notify';
 
 const ROUTES = ['customers', 'suppliers', 'inventory', 'jobs', 'card-files'].map((r) => `POST /import/${r}`);
 const access = (allowed) => vi.spyOn(users, 'myAccess').mockResolvedValue({ role: 'admin', areas: [], allowed });
@@ -109,6 +110,83 @@ test('Import still imports, and reloads what it changed', async () => {
   expect(invalidate).toHaveBeenCalledWith({ queryKey: ['customers'] });
 });
 
+test('a server that imported instead of checking is never reported as a check', async () => {
+  // The website and the API deploy apart. An API without `?check=true` imports
+  // the file and answers an import's report, with no `check` in it.
+  customers.mockResolvedValue({ inserted: 2, updated: 0, skipped: 0, errors: [] });
+  const { client } = renderWithQuery(<ImportModule />);
+  const invalidate = vi.spyOn(client, 'invalidateQueries');
+  const card = screen.getByRole('region', { name: 'Customers' });
+  await chooseFile(card);
+  fireEvent.click(await within(card).findByRole('button', { name: 'Check file (nothing is saved)' }));
+
+  expect(await within(card).findByText(
+    'The server imported this file: it does not support checking yet. Look at the imported records before importing again.',
+  )).toBeInTheDocument();
+  expect(within(card).queryByText(/nothing saved/)).not.toBeInTheDocument();
+  // It was saved, so what it changed is reloaded.
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: ['customers'] });
+});
+
+test('a file chosen again is read again, so the file as it is now is the one sent', async () => {
+  // A browser sends no change for the same file chosen again unless the input
+  // was emptied; and Chrome and Edge will not send a file changed on disk
+  // since it was chosen. "Fix them in the file and check again" needs both.
+  const emptied = vi.spyOn(HTMLInputElement.prototype, 'value', 'set');
+  renderWithQuery(<ImportModule />);
+  const card = screen.getByRole('region', { name: 'Customers' });
+  const input = within(card).getByLabelText(/Click to select CSV file/);
+  await chooseFile(card);
+  expect(emptied).toHaveBeenCalledWith('');
+  expect(emptied.mock.contexts).toContain(input);
+
+  const fixed = new File(['Card Code,Name\nCK-1,One\n'], 'cardfiles.csv', { type: 'text/csv' });
+  fireEvent.change(input, { target: { files: [fixed] } });
+  await waitFor(() => expect(preview).toHaveBeenLastCalledWith(fixed));
+  fireEvent.click(within(card).getByRole('button', { name: 'Check file (nothing is saved)' }));
+  await waitFor(() => expect(customers).toHaveBeenCalledWith(fixed, { check: true }));
+});
+
+const CHOOSE_AGAIN = 'Could not read cardfiles.csv: if you changed it since you chose it, choose it again, then check.';
+
+test('a file changed on disk since it was chosen is asked for again', async () => {
+  // Chrome's upload of it fails as a network failure does, "Failed to fetch";
+  // reading it fails too.
+  customers.mockRejectedValue(new TypeError('Failed to fetch'));
+  vi.spyOn(FILE, 'arrayBuffer').mockRejectedValue(new DOMException('The requested file could not be read', 'NotReadableError'));
+  renderWithQuery(<ImportModule />);
+  const card = screen.getByRole('region', { name: 'Customers' });
+  await chooseFile(card);
+  fireEvent.click(await within(card).findByRole('button', { name: 'Check file (nothing is saved)' }));
+  expect(await within(card).findByText(CHOOSE_AGAIN)).toBeInTheDocument();
+});
+
+test('a file that cannot be read when it is chosen is asked for again', async () => {
+  // The preview is the first upload of it, and fails the same way.
+  const told = [];
+  const stop = subscribe((n) => told.push(n));
+  try {
+    preview.mockRejectedValue(new TypeError('Failed to fetch'));
+    vi.spyOn(FILE, 'arrayBuffer').mockRejectedValue(new DOMException('The requested file could not be read', 'NotReadableError'));
+    renderWithQuery(<ImportModule />);
+    await chooseFile(screen.getByRole('region', { name: 'Customers' }));
+    await waitFor(() => expect(told).toContainEqual({ message: CHOOSE_AGAIN, type: 'error' }));
+  } finally {
+    stop();
+  }
+});
+
+test('a failed upload of a file that still reads is not blamed on the file', async () => {
+  // The API out of reach fails the same way; the file is not the problem.
+  customers.mockRejectedValue(new TypeError('Failed to fetch'));
+  renderWithQuery(<ImportModule />);
+  const card = screen.getByRole('region', { name: 'Customers' });
+  await chooseFile(card);
+  fireEvent.click(await within(card).findByRole('button', { name: 'Check file (nothing is saved)' }));
+  expect(await within(card).findByText('Failed to fetch')).toBeInTheDocument();
+  expect(within(card).queryByText(CHOOSE_AGAIN)).not.toBeInTheDocument();
+});
+
 test('neither is offered to someone who may not import', async () => {
   vi.restoreAllMocks();
   access(['GET /jobs']);
@@ -146,4 +224,6 @@ test('explains itself before anything is uploaded', () => {
   renderWithQuery(<ImportModule />);
   expect(screen.getByText('How it works')).toBeInTheDocument();
   expect(screen.getAllByText('Click to select CSV file').length).toBeGreaterThan(0);
+  // The jobs import takes the invoice-number lock for its run, by design.
+  expect(screen.getByText(/holds up invoicing until it finishes/)).toBeInTheDocument();
 });

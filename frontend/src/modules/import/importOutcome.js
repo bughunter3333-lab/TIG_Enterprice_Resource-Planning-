@@ -22,10 +22,16 @@ export function reportFigures(report) {
   ];
 }
 
-/** One line saying what the report comes to: `{ tone: 'ok' | 'danger', text }`. */
+/**
+ * One line saying what the report comes to: `{ tone: 'ok' | 'warn' | 'danger', text }`.
+ * A file with no rows to import is a warning, never "every row would import";
+ * a report without a rows count (an older server) is not taken for one.
+ */
 export function reportHeadline(report) {
   const skipped = report.skipped ?? 0;
+  const empty = report.rows_read === 0;
   if (!report.check) {
+    if (empty) return { tone: 'warn', text: 'Import complete: the file had no rows to import.' };
     return skipped
       ? { tone: 'danger', text: `Import complete: ${plural(skipped, 'row', 'rows')} skipped` }
       : { tone: 'ok', text: 'Import complete' };
@@ -34,6 +40,12 @@ export function reportHeadline(report) {
     return {
       tone: 'danger',
       text: 'Checked, nothing saved: the database would refuse this file, so importing it would save nothing.',
+    };
+  }
+  if (empty) {
+    return {
+      tone: 'warn',
+      text: 'Checked, nothing saved: the file has no rows to import (blank rows and # rows are not read).',
     };
   }
   if (skipped) {

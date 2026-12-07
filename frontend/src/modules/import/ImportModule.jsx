@@ -9,6 +9,25 @@ import * as api from '../../api';
 import ImportReport from './ImportReport';
 
 /**
+ * Whether an upload of `file` failed because the file changed on disk since
+ * it was chosen. Chrome and Edge will not send such a file: the upload fails
+ * as a network failure does ("Failed to fetch"). Reading the file fails then
+ * too, which tells the two apart — the API out of reach is not blamed on it.
+ */
+async function changedSinceChosen(e, file) {
+  if (!(e instanceof TypeError)) return false;
+  try {
+    await file.arrayBuffer();
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+const chooseAgain = (file) =>
+  `Could not read ${file.name}: if you changed it since you chose it, choose it again, then check.`;
+
+/**
  * Data import — the CSV/spreadsheet loader for customers, stock, suppliers and
  * jobs.
  *
@@ -92,8 +111,23 @@ export default function ImportModule() {
       const preview = await api.importData.preview(file);
       setImportPreviews(p => ({ ...p, [key]: preview }));
     } catch (e) {
-      notify(`Could not read ${file.name}: ${e?.message || 'preview failed'}`, { type: 'error' });
+      const changed = await changedSinceChosen(e, file);
+      notify(changed ? chooseAgain(file) : `Could not read ${file.name}: ${e?.message || 'preview failed'}`, { type: 'error' });
     }
+  };
+
+  // What the server's answer comes to. An API older than `?check=true` (the
+  // website and the API deploy apart) imports the file and answers without
+  // `check`: only a report the server marks as a check saved nothing.
+  const recordResult = (key, check, result) => {
+    const saved = result?.check !== true;
+    setImportResults(r => ({
+      ...r,
+      [key]: check && saved
+        ? { ok: false, check, error: 'The server imported this file: it does not support checking yet. Look at the imported records before importing again.' }
+        : { ...result, check: !saved, ok: true },
+    }));
+    return saved;
   };
 
   // `check`: the same import, run row by row and saved nowhere — the report
@@ -110,8 +144,7 @@ export default function ImportModule() {
       } else {
         result = await api.importData[key](file, { check });
       }
-      setImportResults(r => ({ ...r, [key]: { ...result, check, ok: true } }));
-      if (check) return; // nothing changed
+      if (!recordResult(key, check, result)) return; // nothing changed
       // Refresh the affected data via React Query cache invalidation
       if (key === 'customers') queryClient.invalidateQueries({ queryKey: ['customers'] });
       if (key === 'suppliers') queryClient.invalidateQueries({ queryKey: ['suppliers'] });
@@ -119,7 +152,8 @@ export default function ImportModule() {
       if (key === 'jobs') queryClient.invalidateQueries({ queryKey: ['jobs'] });
       if (key === 'card-files') queryClient.invalidateQueries({ queryKey: ['cardFiles'] });
     } catch (e) {
-      setImportResults(r => ({ ...r, [key]: { ok: false, check, error: e.message } }));
+      const error = (await changedSinceChosen(e, file)) ? chooseAgain(file) : e.message;
+      setImportResults(r => ({ ...r, [key]: { ok: false, check, error } }));
     } finally {
       setImportLoading(l => ({ ...l, [key]: false }));
     }
@@ -145,6 +179,7 @@ export default function ImportModule() {
           <li>Fill it in with your existing data (or export from your old ERP and use the flexible column matching — most common column names are recognised automatically).</li>
           <li>Upload the file below and click <strong>Check file</strong> first: it runs the import row by row and saves nothing, then lists every problem by row and every column it does not read.</li>
           <li>When the check is clean, click <strong>Import</strong>.</li>
+          <li>Checking or importing <strong>Jobs</strong> holds up invoicing until it finishes.</li>
           <li>Existing records with the same ID will be <strong>updated</strong>. New records will be <strong>inserted</strong>.</li>
         </ol>
       </div>
@@ -199,7 +234,13 @@ export default function ImportModule() {
                     type="file"
                     accept=".csv"
                     className="hidden"
-                    onChange={e => handleFileSelect(entity.key, e.target.files?.[0])}
+                    onChange={e => {
+                      // Emptied once read, so choosing the same file again —
+                      // fixed on disk — is a change, and it is read again.
+                      const picked = e.target.files?.[0];
+                      e.target.value = '';
+                      handleFileSelect(entity.key, picked);
+                    }}
                   />
                   {file ? (
                     <div className="text-center">

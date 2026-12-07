@@ -590,9 +590,27 @@ def _decode(content: bytes) -> str:
 
 
 def parse_csv(content: bytes) -> list[dict]:
-    """Decode and parse CSV, handling BOM and common encodings."""
-    reader = csv.DictReader(io.StringIO(_decode(content)))
-    return [dict(row) for row in reader]
+    """The file's rows under its headers, each as `csv.DictReader` gives one: a
+    header given twice, the later column is the one; a short row has None for
+    the headers it lacks; cells beyond the headers are listed under None.
+
+    But an empty line is a row of nothing, where DictReader drops it, so every
+    row keeps its number (`_data_rows`). Rows are counted, not lines: a quoted
+    cell may run over two lines (so not `reader.line_num`).
+    """
+    reader = csv.reader(io.StringIO(_decode(content)))
+    headers = next(reader, None)
+    if headers is None:
+        return []
+    rows = []
+    for cells in reader:
+        row: dict = dict(zip(headers, cells))
+        if len(cells) > len(headers):
+            row[None] = cells[len(headers) :]
+        else:
+            row.update(dict.fromkeys(headers[len(cells) :]))
+        rows.append(row)
+    return rows
 
 
 def csv_headers(content: bytes) -> list[str]:
@@ -603,9 +621,10 @@ def csv_headers(content: bytes) -> list[str]:
 def _data_rows(rows: list[dict]) -> Iterator[tuple[int, dict]]:
     """(row number, row) for each row that holds data. Blank rows and the `#`
     comment rows Jim2 templates carry are passed over and keep their numbers:
-    row 1 is the first row under the headers."""
+    row 1 is the first row under the headers. Cells beyond the headers are
+    data too (`_extra_cells`); empty ones, trailing commas, are not."""
     for i, row in enumerate(rows, 1):
-        values = list(row.values())
+        values = [v for k, v in row.items() if k is not None] + (row.get(None) or [])
         if values and str(values[0]).startswith("#"):
             continue
         if not any(v and str(v).strip() for v in values):
@@ -623,6 +642,7 @@ def map_row(row: dict, field_map: dict[str, list[str]]) -> dict:
     lowered = {
         normalise_key(k): (v.strip() if isinstance(v, str) else v)
         for k, v in row.items()
+        if k is not None  # cells beyond the headers: `_extra_cells`
     }
     result = {}
     for canonical, aliases in field_map.items():
@@ -815,7 +835,8 @@ def _finish(db: Session, outer: SessionTransaction, *, check: bool) -> str | Non
         return None
     try:
         db.flush()
-    except SQLAlchemyError as exc:
+    # psycopg2 refuses some values (a NUL in text) with a ValueError of its own.
+    except (SQLAlchemyError, ValueError) as exc:
         outer.rollback()
         return (
             "the database would refuse the file as a whole, so nothing would "
@@ -825,7 +846,7 @@ def _finish(db: Session, outer: SessionTransaction, *, check: bool) -> str | Non
     return None
 
 
-def _database_says(exc: SQLAlchemyError) -> str:
+def _database_says(exc: Exception) -> str:
     return str(getattr(exc, "orig", None) or exc).splitlines()[0]
 
 
@@ -856,9 +877,34 @@ def _too_long(model, data: dict) -> str | None:
     return "; ".join(over) or None
 
 
+def _holds_nul(data: dict) -> str | None:
+    """Each text holding a NUL character. Postgres refuses one at the save —
+    psycopg2 with a ValueError, not a database error, so a check answered a
+    500 — and took every other row of the file with it; SQLite stores it."""
+    nul = [
+        f"{key.replace('_', ' ')} holds a NUL (0x00) character"
+        for key, value in data.items()
+        if isinstance(value, str) and "\x00" in value
+    ]
+    return "; ".join(nul) or None
+
+
+def _extra_cells(row: dict) -> str | None:
+    """A row with more cells than the headers, the extra ones holding data: an
+    unquoted comma in a name moves every cell after it a column over. Empty
+    ones (trailing commas) are nothing, and the row imports."""
+    extra = row.get(None) or []
+    if not any(cell.strip() for cell in extra):
+        return None
+    cells = "cell" if len(extra) == 1 else "cells"
+    return f"row has {len(extra)} more {cells} than the header (an unquoted comma?)"
+
+
 def _repeated(what: str, code: str, first_row: int) -> str:
-    """A code a file gives twice. The second was added beside the first, and
-    the database refused both at the commit, with every other row."""
+    """A code the file adds and then gives again. The second was added beside
+    the first, and the database refused both at the commit, with every other
+    row. A code already saved is not one: each row that gives it updates it,
+    and the last row's values stand."""
     return f"{what} {code} is on row {first_row} of this file already"
 
 
@@ -938,6 +984,10 @@ async def import_customers(
     for i, row in _data_rows(parse_csv(content)):
         tally.read += 1
         try:
+            extra = _extra_cells(row)
+            if extra:
+                tally.refuse(i, extra)
+                continue
             mapped = map_row(row, CUSTOMER_MAP)
             if not mapped.get("name"):
                 tally.refuse(i, "Missing required field: name")
@@ -964,9 +1014,9 @@ async def import_customers(
                 "account_manager": mapped.get("account_manager"),
                 "status": mapped.get("status") or "Active",
             }
-            too_long = _too_long(Customer, data)
-            if too_long:
-                tally.refuse(i, too_long)
+            refused = _too_long(Customer, data) or _holds_nul(data)
+            if refused:
+                tally.refuse(i, refused)
                 continue
 
             if existing:
@@ -977,7 +1027,7 @@ async def import_customers(
             else:
                 db.add(Customer(**data))
                 tally.inserted += 1
-            seen[cust_id] = i
+                seen[cust_id] = i
         except Exception as e:
             tally.refuse(i, str(e))
 
@@ -1007,6 +1057,10 @@ async def import_suppliers(
     for i, row in _data_rows(parse_csv(content)):
         tally.read += 1
         try:
+            extra = _extra_cells(row)
+            if extra:
+                tally.refuse(i, extra)
+                continue
             mapped = map_row(row, SUPPLIER_MAP)
             if not mapped.get("name"):
                 tally.refuse(i, "Missing required field: name")
@@ -1029,9 +1083,9 @@ async def import_suppliers(
                 "currency": mapped.get("currency") or "AUD",
                 "status": mapped.get("status") or "Active",
             }
-            too_long = _too_long(Supplier, data)
-            if too_long:
-                tally.refuse(i, too_long)
+            refused = _too_long(Supplier, data) or _holds_nul(data)
+            if refused:
+                tally.refuse(i, refused)
                 continue
 
             if existing:
@@ -1042,7 +1096,7 @@ async def import_suppliers(
             else:
                 db.add(Supplier(**data))
                 tally.inserted += 1
-            seen[sup_id] = i
+                seen[sup_id] = i
         except Exception as e:
             tally.refuse(i, str(e))
 
@@ -1072,6 +1126,10 @@ async def import_inventory(
     for i, row in _data_rows(parse_csv(content)):
         tally.read += 1
         try:
+            extra = _extra_cells(row)
+            if extra:
+                tally.refuse(i, extra)
+                continue
             mapped = map_row(row, INVENTORY_MAP)
             if not mapped.get("sku") or not mapped.get("name"):
                 tally.refuse(i, "Missing required fields: sku or name")
@@ -1100,9 +1158,9 @@ async def import_inventory(
                 "location": mapped.get("location"),
                 "status": mapped.get("status") or "Active",
             }
-            too_long = _too_long(InventoryItem, data)
-            if too_long:
-                tally.refuse(i, too_long)
+            refused = _too_long(InventoryItem, data) or _holds_nul(data)
+            if refused:
+                tally.refuse(i, refused)
                 continue
 
             if existing:
@@ -1113,7 +1171,7 @@ async def import_inventory(
             else:
                 db.add(InventoryItem(**data))
                 tally.inserted += 1
-            seen[mapped["sku"]] = i
+                seen[mapped["sku"]] = i
         except Exception as e:
             tally.refuse(i, str(e))
 
@@ -1390,6 +1448,10 @@ async def import_jobs(
     for i, row in _data_rows(parse_csv(content)):
         tally.read += 1
         try:
+            extra = _extra_cells(row)
+            if extra:
+                tally.refuse(i, extra)
+                continue
             mapped = map_row(row, JOB_MAP)
             if not mapped.get("customer_name") and not mapped.get("customer_id"):
                 tally.refuse(i, "Missing customer_name or Cust#")
@@ -1450,8 +1512,10 @@ async def import_jobs(
                 "serial_no": mapped.get("serial_no"),
                 "name_contact": mapped.get("name_contact"),
             }
-            refused = _too_long(Job, data) or _no_such_customer(
-                db, cust_id, given=bool(mapped.get("customer_id"))
+            refused = (
+                _too_long(Job, data)
+                or _holds_nul(data)
+                or _no_such_customer(db, cust_id, given=bool(mapped.get("customer_id")))
             )
             if refused:
                 tally.refuse(i, refused)
@@ -1504,6 +1568,10 @@ async def import_card_files(
     for i, row in _data_rows(parse_csv(content)):
         tally.read += 1
         try:
+            extra = _extra_cells(row)
+            if extra:
+                tally.refuse(i, extra)
+                continue
             mapped = map_row(row, CARD_FILE_MAP)
             ship_code = mapped.get("ship_code")
             if not ship_code:
@@ -1538,9 +1606,9 @@ async def import_card_files(
                 "email": mapped.get("email"),
                 "notes": mapped.get("notes"),
             }
-            too_long = _too_long(CardFile, data)
-            if too_long:
-                tally.refuse(i, too_long)
+            refused = _too_long(CardFile, data) or _holds_nul(data)
+            if refused:
+                tally.refuse(i, refused)
                 continue
 
             if existing:
@@ -1551,7 +1619,7 @@ async def import_card_files(
             else:
                 db.add(CardFile(**data))
                 tally.inserted += 1
-            seen[ship_code] = i
+                seen[ship_code] = i
         except Exception as e:
             tally.refuse(i, str(e))
 

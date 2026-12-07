@@ -70,6 +70,22 @@ describe('reportHeadline', () => {
     });
   });
 
+  test('a file with no rows to import is not called clean', () => {
+    const empty = { ...REPORT, rows_read: 0, inserted: 0, updated: 0, skipped: 0, errors: [] };
+    expect(reportHeadline(empty)).toEqual({
+      tone: 'warn',
+      text: 'Checked, nothing saved: the file has no rows to import (blank rows and # rows are not read).',
+    });
+    expect(reportHeadline({ ...empty, check: false })).toEqual({
+      tone: 'warn', text: 'Import complete: the file had no rows to import.',
+    });
+  });
+
+  test('an older report without a rows count is not taken for an empty file', () => {
+    const { rows_read: _, ...older } = REPORT;
+    expect(reportHeadline({ ...older, check: false, skipped: 0 })).toEqual({ tone: 'ok', text: 'Import complete' });
+  });
+
   test('an import says it is complete, and what it skipped', () => {
     expect(reportHeadline({ ...REPORT, check: false, skipped: 0 })).toEqual({ tone: 'ok', text: 'Import complete' });
     expect(reportHeadline({ ...REPORT, check: false })).toEqual({ tone: 'danger', text: 'Import complete: 3 rows skipped' });

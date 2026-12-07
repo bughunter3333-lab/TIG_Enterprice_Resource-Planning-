@@ -25,8 +25,12 @@ Every import route — `/import/customers`, `/import/suppliers`,
   only flush; a row's `savepoint.commit()` is a release of its savepoint. The
   one commit is in `_finish`, and a check never reaches it.
 - Postgres row ids a check used (serial sequences) are not handed back, as
-  with any rolled-back transaction. Nothing an import writes reads them as a
-  document number.
+  with any rolled-back transaction. A journal entry's reference is its row id
+  (`JE-000123`, `ledger.entry_number`), so a check of a jobs file uses some
+  references up: they are references, not a gap-free numbering. Invoice
+  numbers come from the `company_settings` counter, and credit-note numbers
+  from the notes themselves (the next after the highest, under the same
+  lock); both are rolled back with the check, so neither has a gap.
 - The jobs import takes the number-sequence lock before its savepoint, as the
   lock order asks (`2026-11-15-lock-order.md`): a lock taken in a savepoint
   that is rolled back is let go. A check holds it until the request ends, as
@@ -39,7 +43,7 @@ An import and its check answer the same report; `check` says which it was.
 | Field | |
 | --- | --- |
 | `check` | true for a check |
-| `rows_read` | rows that hold data. Row 1 is the first row under the headers; blank rows and `#` comment rows are not read and keep their numbers |
+| `rows_read` | rows that hold data. Row 1 is the first row under the headers; blank rows (an empty line among them) and `#` comment rows are not read and keep their numbers |
 | `inserted`, `updated`, `skipped` | what the rows did, or would do. `rows_read` is their sum |
 | `errors` | every refused row as `{row, error}` — all of them, no longer the first 20 |
 | `save_error` | a check only: the database would refuse the file at the save, so the import would fail as a whole and save nothing. The import itself answers a server error then, as it always has |
@@ -58,6 +62,18 @@ The columns each import needs:
   customer UNKNOWN, and is refused when there is none); Status (without it
   every job comes in as FINISH).
 - Card files: Card Code / Ship#.
+
+### Row numbers
+
+A row's number is its place under the headers, counting every row the file
+has, read or not. `parse_csv` reads the file with `csv.reader` and keeps an
+empty line as a row of nothing: `csv.DictReader` dropped it, so every row
+after one was reported a row early. Rows are counted, not lines — a quoted
+cell may run over two lines and is still one row. Otherwise a row is as
+DictReader gives it: a header given twice, the later column is read; a short
+row has nothing for the headers it lacks; cells beyond the headers are kept
+apart (`_extra_cells`). A file without codes is coded by this number
+(`CUST-IMP-0003`, `SUP-IMP-0003`, `IMP-000003` for the third row).
 
 ## All or nothing
 
@@ -81,11 +97,24 @@ the check alike:
 
 - A value longer than its column: "phone is 32 characters; it holds at most
   30".
-- A code given twice in one file (customer, supplier, stock or ship code): the
+- A NUL character in a text: "name holds a NUL (0x00) character"
+  (`_holds_nul`). psycopg2 refuses one with a plain `ValueError`, not a
+  database error, so it was a 500 for the check as well as the import. The
+  check's save catches a `ValueError` too, as a `save_error`.
+- A code the file adds twice (customer, supplier, stock or ship code): the
   second row is refused, naming the first. Two inserts of one key failed the
-  commit.
+  commit. A code already saved is not refused: each row that gives it updates
+  it, and the last row's values stand, as they always have.
 - A job whose Cust# is not in the system (the job's foreign key): "import the
   customers first, or correct the Cust#".
+
+And one the file has written wrongly, which every import refuses first: a row
+with more cells than the header, the extra ones holding data — "row has 1 more
+cell than the header (an unquoted comma?)" (`_extra_cells`). An unquoted comma
+in a name moves every cell after it a column over. Extra cells that are empty
+(trailing commas) are nothing: the row imports, and a row of empty cells only
+is blank. Before, any extra cell refused the row with "'NoneType' object has
+no attribute 'strip'".
 
 Decision: these change a real import from "a server error, nothing saved" to
 "that row skipped and listed". The other way — a check that predicts the
@@ -101,6 +130,32 @@ update"), every problem by row, then the columns not recognised, not read and
 missing. A check reloads nothing; an import reloads what it changed. Both are
 offered by the route's own gate (`useOffer('POST', '/import/<kind>')`): the
 check is the same route.
+
+- The screen trusts the server's `check`, never its own. The website and the
+  API are separate Vercel projects, and an API build that fails leaves the old
+  API live: one without `?check=true` imports the file and answers an
+  import's report. "Nothing saved" is said only of a report marked
+  `check: true`; a check answered without it says "The server imported this
+  file: it does not support checking yet. Look at the imported records before
+  importing again." and reloads what an import reloads.
+- A file with no rows to import (`rows_read` 0) is a warning, not a clean
+  check: "Checked, nothing saved: the file has no rows to import (blank rows
+  and # rows are not read)."; an import says "Import complete: the file had
+  no rows to import." A report without `rows_read` (an older API) is not
+  taken for one.
+- "Fix them in the file and check again": the file input is emptied as soon
+  as the chosen file is taken from it, so choosing the same file again is a
+  change and the file is read afresh. Chrome and Edge will not send a file
+  changed on disk since it was chosen — the upload (the preview, the check or
+  the import) fails as a network failure does, a `TypeError` "Failed to
+  fetch". The screen then reads the file itself: if that fails too it says
+  "Could not read <name>: if you changed it since you chose it, choose it
+  again, then check."; if it reads, the failure is the API's (out of reach)
+  and is shown as it is. Decision: a `TypeError` alone is not taken for a
+  changed file, so an outage is never blamed on the file.
+- "How it works" says that checking or importing Jobs holds up invoicing
+  until it finishes: the jobs import holds the number-sequence lock, which
+  every invoice takes, for its whole run (above), by design.
 
 ## Not changed
 
