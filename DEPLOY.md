@@ -128,7 +128,7 @@ Previews of pull requests are full copies of the website, wired to the same API.
 
 1. After the switch: `https://tig-enterprice-resource-planning.vercel.app/api/health` returns `{"status":"ok", …}` — the website reaches the API through the rewrite.
 2. Open the website → **Sign In** with the seeded admin. On first sign-in with a password someone else chose, the app asks for a password of your own.
-3. **Turn on two-factor for every admin account** — *Set up two-factor* on the sign-in card. It is offered, not forced: an admin without it is protected only by the password and the lockout.
+3. **Two-factor for admins** — there is nothing to turn on: an admin without it is shown a code to scan right after the password and goes in with the first code from their authenticator app.
 4. If sign-in fails: is `/api/health` green through the website, and `/health/ready` on the API's own address? Is the host in `frontend/vercel.json` the API project's address? In the Network tab, `/api/auth/login` should be `200`, not `404` (wrong rewrite host) or `500`/`502` (the API failed — the API project's *Logs* say why).
 
 The build id in the status bar (bottom of the screen) is the commit Vercel built the website from — compare it with the latest commit on GitHub before deciding a fix "didn't work".

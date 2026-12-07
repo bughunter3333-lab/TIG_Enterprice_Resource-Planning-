@@ -10,7 +10,9 @@ import './LoginScreen.css';
  *
  * The steps: credentials, 2FA verify, 2FA setup, and the errors between them.
  * An admin with no second factor yet is sent from the password to setting one
- * up (TwoFactorSetup; backend app/core/two_factor.py) before going in.
+ * up (TwoFactorSetup; backend app/core/two_factor.py) before going in. That is
+ * the card's only setup: the session routes for it need a session the card
+ * never has.
  */
 export default function LoginScreen({ onLogin }) {
   const [step, setStep] = useState('credentials');
@@ -19,7 +21,6 @@ export default function LoginScreen({ onLogin }) {
   const [showPassword, setShowPassword] = useState(false);
   const passwordRef = useRef(null);
   const [code, setCode] = useState('');
-  const [qrCode, setQrCode] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -35,24 +36,18 @@ export default function LoginScreen({ onLogin }) {
     } catch (err) { setError(err.message); } finally { setLoading(false); }
   };
 
-  // The setup cookie ends with the attempt, so going back is signing in afresh.
-  const backFromSetup = () => { setStep('credentials'); setPassword(''); setError(''); };
+  // The setup cookie needs no code to bind an authenticator and sign in, so
+  // going back ends it on the server (sign-out removes it) before signing in
+  // afresh. Waited for, so it cannot land after the next sign-in's cookie; a
+  // failure to reach the server still goes back.
+  const backFromSetup = async () => {
+    try { await auth.logout(); } catch { /* going back regardless */ }
+    setStep('credentials'); setPassword(''); setError('');
+  };
 
   const handle2FA = async (e) => {
     e.preventDefault(); setError(''); setLoading(true);
     try { const res = await auth.verify2fa(code); onLogin(res.user); }
-    catch (err) { setError(err.message); setCode(''); } finally { setLoading(false); }
-  };
-
-  const handleSetup2FA = async () => {
-    setError(''); setLoading(true);
-    try { const res = await auth.setup2fa(); setQrCode(res.qr_code); setStep('setup2fa'); }
-    catch (err) { setError(err.message); } finally { setLoading(false); }
-  };
-
-  const handleConfirm2FA = async (e) => {
-    e.preventDefault(); setError(''); setLoading(true);
-    try { await auth.confirm2fa(code); const user = await auth.me(); onLogin(user); }
     catch (err) { setError(err.message); setCode(''); } finally { setLoading(false); }
   };
 
@@ -136,10 +131,6 @@ export default function LoginScreen({ onLogin }) {
             <button type="submit" className="signin-btn" disabled={loading || !username || !password}>
               {loading ? <>{spinner}Signing in</> : 'Sign in'}
             </button>
-
-            <button type="button" className="signin-link" onClick={handleSetup2FA}>
-              Set up two-factor authentication
-            </button>
           </form>
         )}
 
@@ -162,23 +153,6 @@ export default function LoginScreen({ onLogin }) {
         )}
 
         {step === 'setup-at-sign-in' && <TwoFactorSetup onDone={onLogin} onBack={backFromSetup} />}
-
-        {step === 'setup2fa' && (
-          <form onSubmit={handleConfirm2FA}>
-            {heading('Set up two-factor', 'Scan the code with your authenticator app, then enter the code it shows.')}
-            {qrCode && (
-              <div className="signin-qr">
-                <img data-sensitive src={`data:image/png;base64,${qrCode}`} alt="Two-factor setup QR code" width={168} height={168} />
-              </div>
-            )}
-            {errBox}
-            {codeInput}
-            {pips}
-            <button type="submit" className="signin-btn" disabled={loading || code.length !== 6}>
-              {loading ? <>{spinner}Activating</> : 'Activate'}
-            </button>
-          </form>
-        )}
       </main>
 
       <footer className="signin-foot">Total Image Group · internal system · Sydney</footer>

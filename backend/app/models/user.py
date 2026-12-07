@@ -15,6 +15,10 @@ class User(Base):
     is_active = Column(Boolean, default=True)
     totp_secret = Column(String(64), nullable=True)
     totp_enabled = Column(Boolean, default=False)
+    # The 30-second step of the last code that was accepted, so the same code
+    # is not accepted twice (RFC 6238 5.2). Claimed by one conditional UPDATE
+    # (routers/auth.py `_accept_totp`); emptied with every new secret.
+    totp_last_step = Column(Integer, nullable=True)
     # Bumped on password change to invalidate all previously-issued JWTs.
     token_version = Column(Integer, nullable=False, default=0, server_default="0")
     # The password was chosen by an admin (a new account, or a reset), so two

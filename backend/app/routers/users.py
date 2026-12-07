@@ -349,6 +349,7 @@ def reset_user_password(
     if body.clear_2fa:
         user.totp_enabled = False
         user.totp_secret = None
+        user.totp_last_step = None
     db.commit()
     logger.info(
         "user %s: password reset%s, by %s",
@@ -370,9 +371,10 @@ def reset_user_two_factor(
     (app.core.two_factor); anyone else signs in on a password until they turn it
     on again. The password is left alone — a lost phone is not a lost password.
 
-    Never an admin's own: whoever signs in with the second factor cannot also be
-    the one who takes it off, so a stolen session cannot strip it. A sole admin
-    without their phone is recovered as the spec says
+    Never an admin's own. That shuts the direct path only: an admin session can
+    still make another admin and reset this one's from there, so what holds
+    against a stolen admin session is that it ends and is logged, not this
+    rule. A sole admin without their phone is recovered as the spec says
     (docs/superpowers/specs/2026-11-27-admin-two-factor.md).
     """
     if user_id == current_user.id:
@@ -386,6 +388,7 @@ def reset_user_two_factor(
         )
     user.totp_enabled = False
     user.totp_secret = None
+    user.totp_last_step = None
     # Whoever holds the phone may hold a session too, and a sign-in half done.
     user.token_version = (user.token_version or 0) + 1
     db.commit()

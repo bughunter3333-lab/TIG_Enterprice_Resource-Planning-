@@ -93,8 +93,9 @@ export function editChanges(form, user) {
 /**
  * What the signed-in admin may do to an account. Their own role and their own
  * access are not theirs to take away — the server refuses it too — so there is
- * always an admin left. Nor is their own second factor theirs to remove: a
- * session alone must not be able to strip it.
+ * always an admin left. Nor is their own second factor theirs to remove — the
+ * server refuses that too. It shuts the direct path only (an admin session can
+ * make another admin and reset from there); see the admin two-factor spec.
  */
 export function allowed(me, user) {
   const self = me?.id === user.id;

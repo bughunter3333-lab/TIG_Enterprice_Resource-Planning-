@@ -7,10 +7,13 @@ Interactive (local):
 Non-interactive (cloud — no TTY): set these env vars and run the same command:
     ADMIN_USERNAME, ADMIN_EMAIL, ADMIN_PASSWORD   (ADMIN_FULL_NAME optional)
 When all three required vars are present the prompts are skipped.
+
+The username and the email must both be ones no account has yet.
 """
 import os
 import sys
 import getpass
+from sqlalchemy import func
 from app.database import SessionLocal
 from app.models.user import User
 from app.core.security import MAX_PASSWORD_BYTES, hash_password
@@ -37,9 +40,22 @@ def main():
         print(f"Password must be at most {MAX_PASSWORD_BYTES} bytes.")
         sys.exit(1)
 
+    # Email is unique in the table: an address in use (say, the lost admin's,
+    # left in ADMIN_EMAIL when recovering a sole admin) died on the index with
+    # a traceback. Compared without case, as the Users screen does.
+    if not email:
+        print("An email address is required.")
+        sys.exit(1)
+
     db = SessionLocal()
     if db.query(User).filter(User.username == username).first():
         print("Username already exists.")
+        sys.exit(1)
+    if db.query(User).filter(func.lower(User.email) == func.lower(email)).first():
+        print(
+            f"The email {email} is already used by another account. Use an "
+            "address no account has."
+        )
         sys.exit(1)
 
     user = User(

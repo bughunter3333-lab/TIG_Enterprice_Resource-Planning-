@@ -11,12 +11,17 @@ out. What is asserted here:
 - an admin still on a password another admin chose chooses their own first, and
   sets up the second factor after (no factor is bound to a shared password);
 - an admin can reset another account's second factor, never their own, and an
-  admin so reset sets it up again at their next sign-in.
+  admin so reset sets it up again at their next sign-in;
+- leaving a sign-in part-way (signing out, or another sign-in on the same
+  browser) ends the setup cookie; a second factor in use is never replaced from
+  a session; wrong codes count against the account as wrong passwords do; and a
+  code lets someone in once.
 """
 
 import base64
 import logging
 import re
+import time
 from datetime import timedelta
 
 import pyotp
@@ -35,6 +40,7 @@ from app.core.security import (
 from app.core.two_factor import TWO_FACTOR_ROLES, must_set_up_two_factor
 from app.main import app
 from app.models.user import User
+from app.routers.auth import MAX_FAILED_LOGINS
 
 PASSWORD = "Original1pw"
 START = "/auth/setup-2fa-at-sign-in"
@@ -541,3 +547,192 @@ class TestResettingAnothersSecondFactor:
         with caplog.at_level(logging.INFO, logger="app.routers.users"):
             self._reset(unauth_client, boss, person.id)
         assert "user other: second factor reset, by boss" in caplog.text
+
+
+LOCKED = "Too many failed sign-in attempts"
+
+
+def _from(address):
+    """A request from this address, as far as the rate limits can tell."""
+    return {"X-Forwarded-For": address}
+
+
+def _a_code_that_will_last(totp):
+    """The code now, with a few seconds of its step still to run, so a test
+    that uses it more than once does not cross into the next step."""
+    left = totp.interval - time.time() % totp.interval
+    if left < 5:
+        time.sleep(left + 0.1)
+    return totp.now()
+
+
+@pytest.mark.integration
+class TestEveryWayOutEndsTheSetupCookie:
+    """For ten minutes the setup cookie is all it takes — no code — to bind an
+    authenticator to the account and be signed in. Leaving the attempt, by
+    signing out or by someone signing in on the same browser, ends it."""
+
+    def test_signing_out(self, unauth_client, db):
+        admin = _account(db)
+        assert _sign_in(unauth_client).json()["requires_2fa_setup"] is True
+        assert unauth_client.post("/auth/logout").status_code == 200
+        assert unauth_client.cookies.get("pre_mfa_token") is None
+        assert unauth_client.post(START).status_code == 401
+        db.refresh(admin)
+        assert admin.totp_secret is None
+
+    def test_someone_else_signing_in_on_the_same_browser(self, unauth_client, db):
+        admin = _account(db)
+        _account(db, username="clerk", role="staff")
+        assert _sign_in(unauth_client).json()["requires_2fa_setup"] is True
+        # Not _sign_in, which starts from no cookies: the same browser.
+        r = unauth_client.post(
+            "/auth/login", json={"username": "clerk", "password": PASSWORD}
+        )
+        assert r.json()["user"]["username"] == "clerk"
+        assert unauth_client.cookies.get("pre_mfa_token") is None
+        assert unauth_client.post(START).status_code == 401
+        db.refresh(admin)
+        assert admin.totp_secret is None
+
+
+@pytest.mark.integration
+class TestASecondFactorInUseIsNotReplacedFromASession:
+    """The session routes once wrote a new secret over the one in use before any
+    code from it came back: the owner's authenticator stopped working, and a
+    session left open somewhere could bind the account to another phone."""
+
+    def test_setting_up_again_is_refused_and_the_one_in_use_still_works(
+        self, unauth_client, db
+    ):
+        admin, totp = _with_two_factor(db)
+        in_use = admin.totp_secret
+        r = _as(unauth_client, _cookies(admin)).post("/auth/setup-2fa")
+        assert r.status_code == 409
+        assert "another admin" in r.json()["detail"]
+        db.refresh(admin)
+        assert admin.totp_secret == in_use and admin.totp_enabled
+        assert _sign_in(unauth_client).json() == {"requires_2fa": True}
+        r = unauth_client.post("/auth/verify-2fa", json={"code": totp.now()})
+        assert r.status_code == 200
+
+    def test_confirming_is_refused_too(self, unauth_client, db):
+        admin, totp = _with_two_factor(db)
+        r = _as(unauth_client, _cookies(admin)).post(
+            "/auth/confirm-2fa", json={"code": totp.now()}
+        )
+        assert r.status_code == 409
+        db.refresh(admin)
+        assert admin.totp_enabled
+
+
+@pytest.mark.integration
+class TestWrongCodesCountAgainstTheAccount:
+    """The limit per address is walked round by changing address, and the right
+    password is no longer the end of it while a code is still to come: five
+    wrong codes lock the account as five wrong passwords do."""
+
+    def _wrong_code(self, client, address, totp):
+        client.cookies.clear()
+        r = client.post(
+            "/auth/login",
+            json={"username": "person", "password": PASSWORD},
+            headers=_from(address),
+        )
+        assert r.json() == {"requires_2fa": True}
+        r = client.post(
+            "/auth/verify-2fa",
+            json={"code": _not(totp.now())},
+            headers=_from(address),
+        )
+        assert r.status_code == 401
+
+    def test_five_lock_it_from_however_many_addresses(self, unauth_client, db):
+        admin, totp = _with_two_factor(db)
+        for i in range(MAX_FAILED_LOGINS):
+            self._wrong_code(unauth_client, f"203.0.113.{i}", totp)
+        # The last sign-in's cookie was issued before the lock: it still holds,
+        # the account does not let it in.
+        r = unauth_client.post(
+            "/auth/verify-2fa",
+            json={"code": totp.now()},
+            headers=_from("203.0.113.50"),
+        )
+        assert r.status_code == 429 and LOCKED in r.json()["detail"]
+        assert unauth_client.cookies.get("access_token") is None
+        unauth_client.cookies.clear()
+        r = unauth_client.post(
+            "/auth/login",
+            json={"username": "person", "password": PASSWORD},
+            headers=_from("203.0.113.51"),
+        )
+        assert r.status_code == 429 and LOCKED in r.json()["detail"]
+        db.refresh(admin)
+        assert admin.locked_until is not None and admin.last_login is None
+
+    def test_fewer_and_the_right_code_signs_in_and_clears_them(self, unauth_client, db):
+        admin, totp = _with_two_factor(db)
+        for i in range(MAX_FAILED_LOGINS - 1):
+            self._wrong_code(unauth_client, f"198.51.100.{i}", totp)
+        db.refresh(admin)
+        # The right password between them did not clear them.
+        assert admin.failed_login_count == MAX_FAILED_LOGINS - 1
+        unauth_client.cookies.clear()
+        here = _from("198.51.100.99")
+        r = unauth_client.post(
+            "/auth/login",
+            json={"username": "person", "password": PASSWORD},
+            headers=here,
+        )
+        assert r.json() == {"requires_2fa": True}
+        r = unauth_client.post(
+            "/auth/verify-2fa", json={"code": totp.now()}, headers=here
+        )
+        assert r.status_code == 200
+        db.refresh(admin)
+        assert admin.failed_login_count == 0 and admin.locked_until is None
+
+
+@pytest.mark.integration
+class TestACodeIsGoodOnce:
+    """RFC 6238 5.2: a code that has let someone in does not let anyone in again,
+    though its 30 seconds have not run out."""
+
+    def test_the_same_code_signs_in_once(self, unauth_client, db):
+        _, totp = _with_two_factor(db)
+        code = _a_code_that_will_last(totp)
+        _sign_in(unauth_client)
+        assert (
+            unauth_client.post("/auth/verify-2fa", json={"code": code}).status_code
+            == 200
+        )
+        _sign_in(unauth_client)
+        r = unauth_client.post("/auth/verify-2fa", json={"code": code})
+        assert r.status_code == 401
+        assert unauth_client.cookies.get("access_token") is None
+
+    def test_a_new_secret_starts_with_no_code_used(self, unauth_client, db):
+        # A step claimed under the old secret is no reason to refuse a code from
+        # the new one, though both fall in the same 30 seconds.
+        admin = _account(db, totp_last_step=2**31 - 1)
+        _sign_in(unauth_client)
+        totp = pyotp.TOTP(unauth_client.post(START).json()["secret"])
+        r = unauth_client.post(CONFIRM, json={"code": totp.now()})
+        assert r.status_code == 200, r.text
+        db.refresh(admin)
+        assert admin.totp_last_step is not None
+
+    def test_clearing_the_second_factor_clears_the_code_used(self, unauth_client, db):
+        boss, _ = _with_two_factor(db, username="boss")
+        one, _ = _with_two_factor(db, username="one", totp_last_step=1)
+        two, _ = _with_two_factor(db, username="two", totp_last_step=1)
+        _as(unauth_client, _cookies(boss))
+        assert unauth_client.post(f"/users/{one.id}/reset-2fa").status_code == 200
+        r = unauth_client.post(
+            f"/users/{two.id}/reset-password",
+            json={"new_password": "Another1pw", "clear_2fa": True},
+        )
+        assert r.status_code == 200
+        db.refresh(one)
+        db.refresh(two)
+        assert one.totp_last_step is None and two.totp_last_step is None

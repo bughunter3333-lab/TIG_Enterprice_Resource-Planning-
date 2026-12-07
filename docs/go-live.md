@@ -44,7 +44,8 @@ Admin → Company Settings:
   to yourself.
 
 Admin → Users and roles: an account for each person, with the right role.
-Admins set up two-factor at their first sign-in; staff may choose to.
+Admins set up two-factor at their first sign-in; no screen offers it to the
+other roles yet.
 
 ## 4. Bring the data across from Jim2 — you and Claude
 

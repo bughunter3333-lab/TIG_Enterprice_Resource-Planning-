@@ -12,10 +12,9 @@ vi.mock('../api', () => ({
   auth: {
     login: vi.fn(),
     verify2fa: vi.fn(),
-    setup2fa: vi.fn(),
-    confirm2fa: vi.fn(),
     setup2faAtSignIn: vi.fn(),
     confirm2faAtSignIn: vi.fn(),
+    logout: vi.fn(),
     me: vi.fn(),
   },
 }));
@@ -86,14 +85,39 @@ describe('an admin with no second factor yet', () => {
   });
 
   test('a sign-in that took too long says so, and they go back to sign in again', async () => {
+    auth.logout.mockResolvedValue({ ok: true });
     auth.setup2faAtSignIn.mockRejectedValue(Object.assign(new Error('Signing in took too long. Sign in again to set up two-factor.'), { status: 401 }));
     signIn();
     expect(await screen.findByRole('alert')).toHaveTextContent('Signing in took too long.');
     expect(screen.getByRole('button', { name: 'Activate' })).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: 'Back to sign in' }));
-    expect(screen.getByRole('heading', { name: 'Sign in' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Sign in' })).toBeInTheDocument();
     expect(screen.getByLabelText('Password')).toHaveValue('');
   });
+
+  // The setup cookie needs no code to bind an authenticator and sign in, so
+  // leaving the step ends it on the server too, not only on the screen.
+  test('going back to sign in signs the half-done attempt out', async () => {
+    auth.logout.mockResolvedValue({ ok: true });
+    signIn();
+    await screen.findByRole('img', { name: 'Two-factor setup QR code' });
+    fireEvent.click(screen.getByRole('button', { name: 'Back to sign in' }));
+    expect(await screen.findByRole('heading', { name: 'Sign in' })).toBeInTheDocument();
+    expect(auth.logout).toHaveBeenCalledTimes(1);
+  });
+
+  test('and goes back to sign in even when signing out fails', async () => {
+    auth.logout.mockRejectedValue(new Error('Could not reach the server'));
+    signIn();
+    await screen.findByRole('img', { name: 'Two-factor setup QR code' });
+    fireEvent.click(screen.getByRole('button', { name: 'Back to sign in' }));
+    expect(await screen.findByRole('heading', { name: 'Sign in' })).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+});
+
+test('the sign-in card offers no setup of its own: it needs a session the card never has', () => {
+  expect(screen.queryByRole('button', { name: /set up two-factor/i })).not.toBeInTheDocument();
 });
 
 test('an account with a second factor is asked for its code, as before', async () => {

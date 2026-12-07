@@ -123,8 +123,18 @@ def get_totp_uri(secret: str, username: str) -> str:
     )
 
 
-def verify_totp(secret: str, code: str) -> bool:
-    return pyotp.TOTP(secret).verify(code, valid_window=0)
+def totp_step(secret: str, code: str) -> Optional[int]:
+    """The 30-second step the code is right for now, or None if it is not.
+
+    The step, not just yes or no, so a code can be accepted once
+    (routers/auth.py `_accept_totp`). One reading of the clock for both, so the
+    step is the one the code was checked against.
+    """
+    totp = pyotp.TOTP(secret)
+    now = datetime.now(timezone.utc)
+    if not totp.verify(code, for_time=now, valid_window=0):
+        return None
+    return totp.timecode(now)
 
 
 def totp_qr_base64(secret: str, username: str) -> str:

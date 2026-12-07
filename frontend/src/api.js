@@ -336,11 +336,6 @@ export const auth = {
   verify2fa: (code) =>
     request('/auth/verify-2fa', { method: 'POST', body: { code } }),
 
-  setup2fa: () => request('/auth/setup-2fa', { method: 'POST' }),
-
-  confirm2fa: (code) =>
-    request('/auth/confirm-2fa', { method: 'POST', body: { code } }),
-
   // An admin with no second factor, between the password and going in: the
   // setup cookie from login (or change of password) opens only these two.
   setup2faAtSignIn: () => request('/auth/setup-2fa-at-sign-in', { method: 'POST' }),
