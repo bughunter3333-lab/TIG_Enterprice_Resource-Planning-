@@ -24,7 +24,7 @@ def sales_csv(
     date_from: date = Query(..., description="First invoice or credit date, ISO"),
     date_to: date = Query(..., description="Last invoice or credit date, ISO"),
     # Xero's account codes are up to ten letters and digits; 200 is its Sales.
-    account_code: str = Query("200", pattern=r"^[A-Za-z0-9.\-]{1,10}$"),
+    account_code: str = Query("200", pattern=r"^[A-Za-z0-9][A-Za-z0-9.\-]{0,9}$"),
     db: Session = Depends(get_db),
     _user: User = Depends(require_staff),
 ):
@@ -33,7 +33,11 @@ def sales_csv(
         raise HTTPException(status_code=400, detail="The range ends before it starts.")
     try:
         rows = xero_export.sales(db, date_from, date_to, account_code)
-    except xero_export.TooManyRows as exc:
+    except (
+        xero_export.TooManyRows,
+        xero_export.UnsafeContact,
+        xero_export.SharedContactNames,
+    ) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     name = f"xero-sales-{date_from.isoformat()}-to-{date_to.isoformat()}.csv"
     return Response(

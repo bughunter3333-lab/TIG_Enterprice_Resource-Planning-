@@ -278,6 +278,61 @@ class TestTotalsMatchTheInvoice:
         assert (rows[0]["*Quantity"], rows[0]["*UnitAmount"]) == ("1", "0.00")
         assert rows[0]["*Description"] == "TEE — TEE description (qty 0)"
 
+    def test_a_store_line_less_a_credit_line_keeps_each_lines_own_gst(self):
+        """$1,000.12 inc from the store less a $909.05 ex line: the invoice is
+        15c ex, 1c GST, 16c inc. The rows' own GST (90.92 and -90.905) is
+        within half a cent of the invoice's, so each keeps its own — not a
+        share in proportion, which put $60.61 and -$60.60 on them."""
+        job = _job(_line("STORE", 1, inc="1000.12"), _line("CREDIT", 1, ex="-909.05"))
+        assert (job.total_ex, job.tax, job.total_inc) == (
+            Decimal("0.15"),
+            Decimal("0.01"),
+            Decimal("0.16"),
+        )
+        rows = _agrees(job)
+        assert [r["TaxAmount"] for r in rows] == ["90.92", "-90.91"]
+
+
+class TestNothingRunsAsAFormula:
+    """A spreadsheet runs a cell that starts with =, +, -, @, a tab or a
+    carriage return as a formula when the file is opened, and the online store
+    can put any words on a line. Free text that starts so is written with an
+    apostrophe in front, which keeps it text."""
+
+    @pytest.mark.parametrize("start", ["=", "+", "-", "@", "\t", "\r"])
+    def test_a_description_that_starts_like_a_formula_is_kept_as_text(self, start):
+        typed = f'{start}HYPERLINK("http://x/","Tee")'
+        job = _job(_line(None, 2, ex=10, description=typed))
+        (row,) = _agrees(job)
+        assert row["*Description"] == f"'{typed}"
+
+    def test_so_is_one_written_with_its_quantity(self):
+        job = _job(_line(None, 109, inc="34.95", description="=SUM(A1:A9)"))
+        (row,) = _agrees(job)
+        assert row["*Description"] == "'=SUM(A1:A9) (qty 109)"
+
+    def test_so_are_the_reference_and_the_address(self):
+        customer = SimpleNamespace(
+            **{
+                **vars(CUSTOMER),
+                "address": "=cmd|'/C calc'!A0, @Level 2, -Bondi NSW 2026",
+            }
+        )
+        (row,) = _agrees(_job(_line("TEE", 1, ex=10), id="+J100"))
+        assert row["Reference"] == "'+J100"
+        job = _job(_line("TEE", 1, ex=10))
+        (row,) = _agrees(job, _rows(job, customer))
+        assert (row["POAddressLine1"], row["POAddressLine2"]) == (
+            "'=cmd|'/C calc'!A0",
+            "'@Level 2",
+        )
+        assert row["POCity"] == "'-Bondi"
+
+    def test_figures_keep_their_sign(self):
+        """A minus on a quantity, unit amount or GST is a sign, not a formula."""
+        rows = _agrees(_job(_line("TEE", 4, ex=10), _line("DISC", 1, ex=-5)))
+        assert (rows[1]["*Quantity"], rows[1]["TaxAmount"]) == ("-1", "-0.50")
+
 
 class TestHiddenLines:
     def test_the_invoice_total_includes_them_and_the_file_names_none(self):

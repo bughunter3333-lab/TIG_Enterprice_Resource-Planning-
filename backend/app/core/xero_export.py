@@ -21,11 +21,17 @@ of it, its quantity in the description.
 Credit notes go in the same file: Xero reads a negative unit amount on a
 positive quantity as a credit note. Customer payments do not: Xero imports
 none, and matches them from the bank feed.
+
+A spreadsheet opening the file runs a cell that starts like a formula, so free
+text that does is written with an apostrophe in front. A contact's name is not
+altered — Xero finds the contact by it — so a file whose contact would run, or
+would be filed under another customer of the same name, is refused instead.
 """
 
 import csv
 import io
 import re
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
@@ -88,6 +94,9 @@ HALF_CENT = Decimal("0.005")
 NOT_ITEMISED = "Included in the invoice total, not itemised"
 NOT_ITEMISED_CREDIT = "Included in the credit, not itemised"
 
+# A spreadsheet runs a cell that starts with one of these as a formula.
+FORMULA_STARTS = ("=", "+", "-", "@", "\t", "\r")
+
 _STATES = "NSW|VIC|QLD|SA|WA|TAS|NT|ACT"
 _TOWN = re.compile(
     rf"^(?P<city>.+?)\s+(?P<region>{_STATES})\s+(?P<postcode>\d{{4}})$",
@@ -98,6 +107,14 @@ _ADDRESS_LINES = 4
 
 class TooManyRows(ValueError):
     """More rows than Xero takes in one file."""
+
+
+class UnsafeContact(ValueError):
+    """A customer's name or email that a spreadsheet would run as a formula."""
+
+
+class SharedContactNames(ValueError):
+    """Customers whose invoices Xero would file under one contact."""
 
 
 @dataclass(frozen=True)
@@ -125,6 +142,13 @@ class _Part:
 def xero_day(day: Optional[date]) -> str:
     """DD/MM/YYYY, as Xero reads an Australian file."""
     return day.strftime("%d/%m/%Y") if day else ""
+
+
+def _safe_text(value: str) -> str:
+    """Free text kept text: one that starts like a formula gets an apostrophe
+    in front, which a spreadsheet shows and never runs. Only for words — a
+    minus on a figure is its sign."""
+    return f"'{value}" if value.startswith(FORMULA_STARTS) else value
 
 
 def contact(customer, fallback: Optional[str]) -> Contact:
@@ -168,14 +192,16 @@ def _shares(gst: list[Decimal], total: Decimal) -> list[Decimal]:
 
     Shared by rounding the running total of the rows' own GST, so a document
     whose GST is its lines' (the job's rule) gives each line its own to within
-    a cent, a line priced inc GST exactly its own. A total the rows do not
-    come to — a header kept from an import, an invoice that charged no GST — is
-    shared in their proportion; with no GST in any row, the last takes it.
+    a cent, a line priced inc GST exactly its own. The job rounds its GST once,
+    half a cent away from zero, so its lines' own come to within half a cent
+    of it either way. A total the rows do not come to that nearly — a header
+    kept from an import, an invoice that charged no GST — is shared in their
+    proportion; with no GST in any row, the last takes it.
     """
     if not gst:
         return []
     whole = sum(gst, ZERO)
-    if _cents(whole) != total:
+    if abs(whole - total) > HALF_CENT:
         if whole == ZERO:
             gst = [ZERO] * (len(gst) - 1) + [total]
         else:
@@ -235,7 +261,7 @@ def _rows(
         rows.append(
             {
                 **head,
-                "*Description": description,
+                "*Description": _safe_text(description),
                 "*Quantity": str(qty),
                 "*UnitAmount": _text(unit, UNIT),
                 "*TaxType": tax_type,
@@ -248,17 +274,19 @@ def _rows(
 def _head(
     who: Contact, number: str, reference: str, day, due, account_code: str
 ) -> dict:
-    """What every row of one document repeats."""
+    """What every row of one document repeats. The contact's name and email
+    are as the customer master has them (`_check_contacts` refuses one that
+    would run as a formula)."""
     lines = list(who.lines) + [""] * (_ADDRESS_LINES - len(who.lines))
     return {
         "*ContactName": who.name,
         "EmailAddress": who.email,
-        **{f"POAddressLine{i + 1}": line for i, line in enumerate(lines)},
-        "POCity": who.city,
+        **{f"POAddressLine{i + 1}": _safe_text(line) for i, line in enumerate(lines)},
+        "POCity": _safe_text(who.city),
         "PORegion": who.region,
-        "POPostalCode": who.postcode,
+        "POPostalCode": _safe_text(who.postcode),
         "*InvoiceNumber": number,
-        "Reference": reference,
+        "Reference": _safe_text(reference),
         "*InvoiceDate": xero_day(day),
         "*DueDate": xero_day(due),
         "*AccountCode": account_code,
@@ -358,20 +386,17 @@ def to_csv(rows: list[dict]) -> str:
 
 def _invoices(db: Session, date_from: date, date_to: date) -> list:
     """Invoiced jobs dated in the range, as the ledger dates them
-    (`parse_date`): ISO, or a day-first date from Jim2."""
-    after = (date_to + timedelta(days=1)).isoformat()
+    (`parse_date`): ISO, or a day-first date from Jim2. Before the day after
+    the last, as a date may carry a time; no day follows `date.max`."""
+    in_range = [Job.invoice_date >= date_from.isoformat()]
+    if date_to < date.max:
+        in_range.append(Job.invoice_date < (date_to + timedelta(days=1)).isoformat())
     candidates = (
         db.query(Job)
         .options(selectinload(Job.items))
         .filter(
             Job.status.in_(INVOICED_STATUSES),
-            or_(
-                and_(
-                    Job.invoice_date >= date_from.isoformat(),
-                    Job.invoice_date < after,
-                ),
-                Job.invoice_date.like("%/%"),
-            ),
+            or_(and_(*in_range), Job.invoice_date.like("%/%")),
         )
     )
     dated = [(parse_date(job.invoice_date), job) for job in candidates]
@@ -407,11 +432,60 @@ def _added(rows: list[dict], more: list[dict]) -> list[dict]:
     return rows
 
 
+def _same_name(name: str) -> str:
+    """A contact name as Xero matches one: case and spacing aside."""
+    return " ".join(name.split()).casefold()
+
+
+def _check_contacts(db: Session, written: set[tuple[str, str, str]]) -> None:
+    """Refuse a file whose contacts Xero would get wrong; `written` is each
+    document's customer id, contact name and email.
+
+    Xero finds the contact by its name, ignoring case, so neither is altered
+    here: a name or email that would run as a formula, or a name another
+    customer in the master shares, is for the owner to correct in Customers.
+    """
+    unsafe = sorted(
+        {
+            cid
+            for cid, name, email in written
+            if name.startswith(FORMULA_STARTS) or email.startswith(FORMULA_STARTS)
+        }
+    )
+    if unsafe:
+        raise UnsafeContact(
+            "A customer's name or email starts with =, +, -, @, a tab or a line "
+            "break, which a spreadsheet runs as a formula. Xero finds the "
+            "contact by its exact name, so it is not changed here: correct it "
+            f"in Customers, then export again — {', '.join(unsafe)}."
+        )
+    master: dict[str, set[str]] = defaultdict(set)
+    for cid, name in db.query(Customer.id, Customer.name):
+        master[_same_name(name or "")].add(cid)
+    shared: dict[str, tuple[str, frozenset[str]]] = {}
+    for cid, name, _email in sorted(written):
+        key = _same_name(name)
+        ids = master.get(key, set()) | {cid}
+        if key and len(ids) > 1:
+            first, before = shared.get(key, (name, frozenset()))
+            shared[key] = (first, before | ids)
+    if shared:
+        listed = "; ".join(
+            f"“{name}” ({', '.join(sorted(ids))})" for name, ids in shared.values()
+        )
+        raise SharedContactNames(
+            "Xero files invoices under one contact per name, whatever its case "
+            f"or spacing, so these customers would share one: {listed}. Rename "
+            "all but one of each in Customers, then export again."
+        )
+
+
 def sales(db: Session, date_from: date, date_to: date, account_code: str) -> list[dict]:
     """Every invoice dated in the range, then every credit note, as Xero's rows.
 
     A document of nothing — no total and no GST — posts nothing to the ledger
-    and is left out here too.
+    and is left out here too. A file whose contacts Xero would get wrong is
+    refused (`_check_contacts`).
     """
     default_terms = db.query(CompanySettings.payment_terms_default).limit(1).scalar()
     jobs = _invoices(db, date_from, date_to)
@@ -428,18 +502,27 @@ def sales(db: Session, date_from: date, date_to: date, account_code: str) -> lis
     }
 
     rows: list[dict] = []
+    written: set[tuple[str, str, str]] = set()
     for job in jobs:
         owed, gst = _customer_total(job.total_inc, job.total_ex, job.tax)
         if owed == ZERO and gst == ZERO:
             continue
         customer = customers.get(job.customer_id)
-        rows = _added(rows, invoice_rows(job, customer, account_code, default_terms))
+        more = invoice_rows(job, customer, account_code, default_terms)
+        written |= {
+            (job.customer_id, r["*ContactName"], r["EmailAddress"]) for r in more
+        }
+        rows = _added(rows, more)
     for note in notes:
         if money(note.total_inc) == ZERO and money(note.tax) == ZERO:
             continue
         customer = customers.get(note.customer_id)
-        rows = _added(
-            rows,
-            credit_note_rows(note, jobs_by_id.get(note.job_id), customer, account_code),
+        more = credit_note_rows(
+            note, jobs_by_id.get(note.job_id), customer, account_code
         )
+        written |= {
+            (note.customer_id, r["*ContactName"], r["EmailAddress"]) for r in more
+        }
+        rows = _added(rows, more)
+    _check_contacts(db, written)
     return rows

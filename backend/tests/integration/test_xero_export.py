@@ -250,6 +250,7 @@ class TestWhatItRefuses:
             {**OCTOBER, "account_code": ""},
             {**OCTOBER, "account_code": "200; DROP"},
             {**OCTOBER, "account_code": "12345678901"},
+            {**OCTOBER, "account_code": "-A1"},
         ],
     )
     def test_missing_or_malformed_parameters(self, client, params):
@@ -266,6 +267,103 @@ class TestWhatItRefuses:
         assert r.status_code == 200
         assert r.text.splitlines() == [",".join(xero_export.HEADER)]
         assert r.headers["x-row-count"] == "0"
+
+    def test_a_range_to_the_last_day_there_is(self, client, october):
+        """No day follows 31 December 9999: the range ends on it, not after."""
+        first, store, november = october
+        r = client.get(URL, params={"date_from": "2026-10-01", "date_to": "9999-12-31"})
+        numbers = {row["*InvoiceNumber"] for row in _rows(r)}
+        assert numbers == {
+            first["invoice"],
+            store["invoice"],
+            november["invoice"],
+            "CN-0001",
+            "CN-0002",
+        }
+
+    @pytest.mark.parametrize(
+        "field, value",
+        [("name", "=X"), ("name", "+61 Fitness"), ("email", "@accounts.example")],
+    )
+    def test_a_contact_that_starts_like_a_formula(
+        self, client, db, october, field, value
+    ):
+        """Xero matches the contact on the exact name, so the name is never
+        altered to keep it from running in a spreadsheet: the customer is
+        named, to be corrected in Customers."""
+        customer = db.get(Customer, CUSTOMER)
+        setattr(customer, field, value)
+        db.commit()
+        r = client.get(URL, params=OCTOBER)
+        assert r.status_code == 422
+        assert CUSTOMER in r.json()["detail"]
+        assert "Customers" in r.json()["detail"]
+
+
+class TestOneContactPerCustomer:
+    """Xero files every invoice whose contact name matches, ignoring case,
+    under one contact. Two customers of the same name would be one in Xero,
+    and their invoices one account's: the file is refused until one is
+    renamed."""
+
+    def test_two_customers_whose_names_differ_only_in_case_and_spacing(
+        self, client, db, october
+    ):
+        db.get(Customer, CUSTOMER).name = "St Mary's School"
+        db.add(Customer(id="STM-2", name="st mary's  school ", credit_limit=0))
+        db.commit()
+        r = client.get(URL, params=OCTOBER)
+        assert r.status_code == 422
+        detail = r.json()["detail"]
+        assert "St Mary's School" in detail
+        assert f"STM-2, {CUSTOMER}" in detail
+
+    def test_a_namesake_with_nothing_in_the_range_is_still_refused(
+        self, client, db, october
+    ):
+        """The other customer need not be in the file: Xero has one contact
+        of that name either way."""
+        db.add(Customer(id="XERO-OLD", name="XERO TEST CO", credit_limit=0))
+        db.commit()
+        r = client.get(URL, params=OCTOBER)
+        assert r.status_code == 422
+        assert "XERO-OLD" in r.json()["detail"]
+
+    def test_namesakes_with_nothing_in_the_file_do_not_stop_it(
+        self, client, db, october
+    ):
+        db.add(Customer(id="DUP-1", name="Bondi Bowls", credit_limit=0))
+        db.add(Customer(id="DUP-2", name="bondi bowls", credit_limit=0))
+        db.commit()
+        assert client.get(URL, params=OCTOBER).status_code == 200
+
+
+class TestWhatTheStoreSends:
+    def test_a_line_that_would_run_as_a_formula_is_written_as_text(
+        self, client_as, db, shop_clock
+    ):
+        """The online store may put any words on a line with no stock code,
+        and the invoice prints them as sent; the file keeps them text."""
+        _setup(db)
+        typed = '=HYPERLINK("http://x/","Tee")'
+        shop_clock("2026-10-06 01:00")
+        r = client_as("portal").post(
+            "/jobs",
+            json={
+                "customer_id": CUSTOMER,
+                "status": "New",
+                "serial_no": "WEB-1",
+                "items": [{"description": typed, "order_qty": 2, "price_inc": 22}],
+            },
+        )
+        assert r.status_code == 200, r.text
+        job_id = r.json()["id"]
+        office = client_as("admin")
+        for status in ("ORDER", "FINISH", "INVOICE"):
+            r = office.post(f"/jobs/{job_id}/status", json={"status": status})
+            assert r.status_code == 200, r.text
+        (row,) = _rows(office.get(URL, params=OCTOBER))
+        assert row["*Description"] == f"'{typed}"
 
 
 class TestWhoMayExport:
