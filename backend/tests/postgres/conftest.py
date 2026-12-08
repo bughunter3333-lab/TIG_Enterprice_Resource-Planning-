@@ -26,6 +26,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
 
+from app.core.config import with_driver
+
 URL = os.environ.get("TEST_POSTGRES_URL")
 
 # Nothing here should wait long: a lock held past this is a bug, not a queue.
@@ -49,7 +51,7 @@ def pg_engine():
             "'test' in its name)"
         )
     engine = create_engine(
-        URL,
+        with_driver(URL),
         poolclass=NullPool,
         connect_args={"options": f"-c lock_timeout={LOCK_TIMEOUT_MS}"},
     )

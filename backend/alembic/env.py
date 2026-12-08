@@ -5,14 +5,21 @@ import os, sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
-from app.core.config import for_alembic_ini, migration_database_url, settings
+from app.core.config import (
+    for_alembic_ini,
+    migration_database_url,
+    settings,
+    with_driver,
+)
 from app.database import Base
 import app.models  # noqa: F401 — ensures all models are registered
 
 config = context.config
 config.set_main_option(
     "sqlalchemy.url",
-    for_alembic_ini(migration_database_url(os.environ, settings.DATABASE_URL)),
+    for_alembic_ini(
+        with_driver(migration_database_url(os.environ, settings.DATABASE_URL))
+    ),
 )
 
 if config.config_file_name is not None:

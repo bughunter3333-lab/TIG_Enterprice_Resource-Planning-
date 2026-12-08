@@ -41,6 +41,22 @@ def migration_database_url(environ: Mapping[str, str], database_url: str) -> str
     return (environ.get("MIGRATION_DATABASE_URL") or "").strip() or database_url
 
 
+_BARE_POSTGRES = "postgresql://"
+
+
+def with_driver(url: str) -> str:
+    """A connection string that names its driver, psycopg2, the one installed.
+
+    SQLAlchemy 2.1 reads a bare `postgresql://` (Supabase's form) as psycopg 3,
+    so the engine and every migration died importing a module the app does not
+    install. Named here, where each engine is made; any other string is as
+    given.
+    """
+    if url.startswith(_BARE_POSTGRES):
+        return "postgresql+psycopg2://" + url[len(_BARE_POSTGRES) :]
+    return url
+
+
 def for_alembic_ini(url: str) -> str:
     """A connection string as Alembic's ini parser needs it.
 

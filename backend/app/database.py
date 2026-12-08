@@ -1,7 +1,7 @@
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import NullPool
-from app.core.config import settings
+from app.core.config import settings, with_driver
 
 
 def engine_options(url: str) -> dict:
@@ -19,7 +19,9 @@ def engine_options(url: str) -> dict:
     return {"poolclass": NullPool}
 
 
-engine = create_engine(settings.DATABASE_URL, **engine_options(settings.DATABASE_URL))
+engine = create_engine(
+    with_driver(settings.DATABASE_URL), **engine_options(settings.DATABASE_URL)
+)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 # How long a request waits for a row another holds before it is told to try

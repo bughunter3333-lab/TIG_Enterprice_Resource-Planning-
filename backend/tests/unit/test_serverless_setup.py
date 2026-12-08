@@ -11,9 +11,10 @@ from pathlib import Path
 
 import pytest
 from alembic.config import Config
+from sqlalchemy import create_engine
 from sqlalchemy.pool import NullPool
 
-from app.core.config import for_alembic_ini, migration_database_url
+from app.core.config import for_alembic_ini, migration_database_url, with_driver
 from app.database import engine_options
 
 SUPABASE = "postgresql://postgres.ref:p%40ss@aws-0-ap-southeast-2.pooler.supabase.com:6543/postgres"
@@ -55,6 +56,32 @@ class TestMigrationConnection:
             config.set_main_option("sqlalchemy.url", SUPABASE)
         config.set_main_option("sqlalchemy.url", for_alembic_ini(SUPABASE))
         assert config.get_main_option("sqlalchemy.url") == SUPABASE
+
+
+@pytest.mark.unit
+class TestTheDriver:
+    """SQLAlchemy 2.1 reads a bare `postgresql://` as psycopg 3, which is not
+    installed: the engine, and every migration, died importing it."""
+
+    def test_a_bare_postgres_string_names_psycopg2(self):
+        assert with_driver(SUPABASE) == SUPABASE.replace(
+            "postgresql://", "postgresql+psycopg2://", 1
+        )
+
+    def test_the_engine_for_it_is_psycopg2(self):
+        engine = create_engine(with_driver(SUPABASE), poolclass=NullPool)
+        assert engine.dialect.driver == "psycopg2"
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "sqlite:///./dev_local.db",
+            "sqlite://",
+            SUPABASE.replace("postgresql", "postgresql+psycopg2", 1),
+        ],
+    )
+    def test_any_other_string_is_left_as_it_is(self, url):
+        assert with_driver(url) == url
 
 
 @pytest.mark.unit
